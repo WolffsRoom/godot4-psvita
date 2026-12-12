@@ -1281,6 +1281,7 @@ so_default_dynlib default_dynlib[] = {
   { "sceKernelGetThreadId", (uintptr_t)&sceKernelGetThreadId },
   { "setjmp", (uintptr_t)&setjmp },
   { "setlocale", (uintptr_t)&setlocale },
+  { "setvbuf", (uintptr_t)&setvbuf },
   { "setsid", (uintptr_t)&setsid },
   { "setsockopt", (uintptr_t)&setsockopt },
   { "signal", (uintptr_t)&signal },
