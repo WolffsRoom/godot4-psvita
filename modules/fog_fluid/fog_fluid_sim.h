@@ -83,24 +83,23 @@ class FogFluidSim : public RefCounted {
 		JOB_QUEUED,
 		JOB_RUNNING,
 	};
+	// The worker thread is shared by every FogFluidSim and lives until the
+	// process exits: Thread::wait_to_finish() (std::thread::join) throws on
+	// the Vita, which aborted the game when a script dropped an async sim.
 	Job job;
 	Array job_result;
 	bool async = false;
-	Thread worker;
-	Semaphore worker_wake;
 	std::atomic<int> job_state{ JOB_IDLE };
-	std::atomic<bool> worker_exit{ false };
 	uint64_t last_wait_usec = 0; // Main thread blocked in the last _sync().
 	uint32_t worker_runs = 0, inline_runs = 0;
-	int worker_affinity_rc = 0;
 
 	void _sync();
 	// Script entry points of step()/build(): wait for a posted job first.
 	void _step_bind(float p_delta, const PackedVector4Array &p_brushes_from, const PackedVector4Array &p_brushes_to, int p_brush_count, const PackedVector4Array &p_bursts, int p_burst_count);
 	Array _build_bind(float p_time, const Vector3 &p_origin, const Vector3 &p_player, const Vector3 &p_camera, const Vector3 &p_light_dir, const Color &p_light, const Color &p_ambient);
 	void _run_job();
-	void _stop_worker();
-	static void _worker_entry(void *p_self);
+	static void _worker_entry(void *p_unused);
+	static bool _ensure_worker();
 
 protected:
 	static void _bind_methods();

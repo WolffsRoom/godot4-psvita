@@ -1,6 +1,7 @@
 #include "fog_fluid_sim.h"
 
 #include "core/object/class_db.h"
+#include "core/os/mutex.h"
 #include "core/os/os.h"
 #include "scene/3d/physics/animatable_body_3d.h"
 #include "scene/3d/physics/physics_body_3d.h"
@@ -14,6 +15,19 @@
 
 static const float NO_GROUND = -1e4f;
 static const float NO_BODY = 1e9f;
+
+namespace {
+// Shared worker state. Never freed: a Thread destroyed while running would
+// terminate the process at exit, and joining is what failed on the Vita.
+struct FogWorker {
+	Thread thread;
+	Semaphore wake;
+	BinaryMutex lock; // Guards `pending` and the hand-over of a job.
+	FogFluidSim *pending = nullptr;
+	int affinity_rc = 0;
+};
+FogWorker *fog_worker = nullptr;
+} // namespace
 
 static _FORCE_INLINE_ float smooth(float p_from, float p_to, float p_x) {
 	if (p_to <= p_from) {
@@ -844,12 +858,13 @@ Dictionary FogFluidSim::get_timings() const {
 	d["async"] = async;
 	d["worker_runs"] = worker_runs;
 	d["inline_runs"] = inline_runs;
-	d["worker_affinity_rc"] = worker_affinity_rc;
+	d["worker_affinity_rc"] = fog_worker ? fog_worker->affinity_rc : 0;
 	return d;
 }
 
+
 FogFluidSim::~FogFluidSim() {
-	_stop_worker();
+	_sync();
 }
 
 void FogFluidSim::_run_job() {
@@ -872,13 +887,23 @@ void FogFluidSim::_sync() {
 		return;
 	}
 	const uint64_t started = OS::get_singleton()->get_ticks_usec();
-	int expected = JOB_QUEUED;
-	if (job_state.compare_exchange_strong(expected, JOB_RUNNING, std::memory_order_acq_rel)) {
+	bool claimed = false;
+	{
+		MutexLock guard(fog_worker->lock);
+		if (fog_worker->pending == this) {
+			fog_worker->pending = nullptr;
+		}
+		int expected = JOB_QUEUED;
+		claimed = job_state.compare_exchange_strong(expected, JOB_RUNNING, std::memory_order_acq_rel);
+	}
+	if (claimed) {
 		// The worker has not started it: do the work here instead of waiting.
 		_run_job();
 		inline_runs++;
 		job_state.store(JOB_IDLE, std::memory_order_release);
 	} else {
+		// The worker owns it; its last access to this object is the store of
+		// JOB_IDLE, so the object may be freed once that is seen.
 		while (job_state.load(std::memory_order_acquire) != JOB_IDLE) {
 			OS::get_singleton()->delay_usec(100);
 		}
@@ -886,52 +911,46 @@ void FogFluidSim::_sync() {
 	last_wait_usec = OS::get_singleton()->get_ticks_usec() - started;
 }
 
-void FogFluidSim::_worker_entry(void *p_self) {
-	FogFluidSim *self = static_cast<FogFluidSim *>(p_self);
+void FogFluidSim::_worker_entry(void *p_unused) {
+	FogWorker *w = fog_worker;
 #ifdef VITA_ENABLED
-	self->worker_affinity_rc = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_2);
+	w->affinity_rc = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_2);
 #endif
 	while (true) {
-		self->worker_wake.wait();
-		if (self->worker_exit.load(std::memory_order_acquire)) {
-			break;
+		w->wake.wait();
+		FogFluidSim *sim = nullptr;
+		{
+			MutexLock guard(w->lock);
+			sim = w->pending;
+			w->pending = nullptr;
+			int expected = JOB_QUEUED;
+			if (sim && !sim->job_state.compare_exchange_strong(expected, JOB_RUNNING, std::memory_order_acq_rel)) {
+				sim = nullptr; // Claimed by the waiting thread meanwhile.
+			}
 		}
-		int expected = JOB_QUEUED;
-		if (self->job_state.compare_exchange_strong(expected, JOB_RUNNING, std::memory_order_acq_rel)) {
-			self->_run_job();
-			self->worker_runs++;
-			self->job_state.store(JOB_IDLE, std::memory_order_release);
+		if (sim) {
+			sim->_run_job();
+			sim->worker_runs++;
+			sim->job_state.store(JOB_IDLE, std::memory_order_release);
 		}
 	}
 }
 
-void FogFluidSim::_stop_worker() {
-	if (!worker.is_started()) {
-		return;
+bool FogFluidSim::_ensure_worker() {
+	if (fog_worker) {
+		return fog_worker->thread.is_started();
 	}
-	_sync();
-	worker_exit.store(true, std::memory_order_release);
-	worker_wake.post();
-	worker.wait_to_finish();
-	worker_exit.store(false, std::memory_order_release);
+	// Plain new: intentionally never freed, kept out of Godot's leak report.
+	fog_worker = new FogWorker;
+	Thread::Settings settings;
+	settings.priority = Thread::PRIORITY_NORMAL;
+	fog_worker->thread.start(_worker_entry, nullptr, settings);
+	return fog_worker->thread.is_started();
 }
 
 void FogFluidSim::set_async(bool p_enabled) {
 	_sync();
-	if (p_enabled == async) {
-		return;
-	}
-	async = p_enabled;
-	if (async) {
-		Thread::Settings settings;
-		settings.priority = Thread::PRIORITY_NORMAL;
-		worker.start(_worker_entry, this, settings);
-		if (!worker.is_started()) {
-			async = false;
-		}
-	} else {
-		_stop_worker();
-	}
+	async = p_enabled && _ensure_worker();
 }
 
 void FogFluidSim::post_step_build(float p_delta, const PackedVector4Array &p_brushes_from, const PackedVector4Array &p_brushes_to, int p_brush_count, const PackedVector4Array &p_bursts, int p_burst_count,
@@ -958,8 +977,18 @@ void FogFluidSim::post_step_build(float p_delta, const PackedVector4Array &p_bru
 		inline_runs++;
 		return;
 	}
-	job_state.store(JOB_QUEUED, std::memory_order_release);
-	worker_wake.post();
+	{
+		MutexLock guard(fog_worker->lock);
+		if (fog_worker->pending && fog_worker->pending != this) {
+			// Another sim already waits for the worker: stay synchronous.
+			_run_job();
+			inline_runs++;
+			return;
+		}
+		job_state.store(JOB_QUEUED, std::memory_order_release);
+		fog_worker->pending = this;
+	}
+	fog_worker->wake.post();
 }
 
 Array FogFluidSim::take_result() {
