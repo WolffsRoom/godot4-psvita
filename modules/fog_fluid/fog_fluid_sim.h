@@ -1,8 +1,12 @@
 #pragma once
 
 #include "core/object/ref_counted.h"
+#include "core/os/semaphore.h"
+#include "core/os/thread.h"
 #include "core/templates/local_vector.h"
 #include "core/variant/typed_array.h"
+
+#include <atomic>
 
 class PhysicsDirectSpaceState3D;
 
@@ -59,17 +63,64 @@ class FogFluidSim : public RefCounted {
 	void bake_texel(PhysicsDirectSpaceState3D *p_space, int p_x, int p_y, float p_node_y, float p_max_surface_height, float p_max_depth);
 	float fog_depth(int p_x, int p_y, const Vector2 &p_world_xz, float p_ground, float p_time, const Vector3 &p_player) const;
 
+	// Asynchronous step()+build() (pattern from the RE4 Vita port): at most
+	// one job in flight on a worker thread, pinned to CPU core 2 on the
+	// Vita (main thread on 0, audio on 1). Every method that touches the
+	// simulation first calls _sync(), which waits for the job; if the worker
+	// has not picked the job up yet, the waiting thread runs it itself ("who
+	// waits works"), so nothing can deadlock and the result is the same as
+	// the synchronous path, one frame later.
+	struct Job {
+		float delta = 0.0f;
+		PackedVector4Array brushes_from, brushes_to, bursts;
+		int brush_count = 0, burst_count = 0;
+		float time = 0.0f;
+		Vector3 origin, player, camera, light_dir;
+		Color light, ambient;
+	};
+	enum {
+		JOB_IDLE,
+		JOB_QUEUED,
+		JOB_RUNNING,
+	};
+	Job job;
+	Array job_result;
+	bool async = false;
+	Thread worker;
+	Semaphore worker_wake;
+	std::atomic<int> job_state{ JOB_IDLE };
+	std::atomic<bool> worker_exit{ false };
+	uint64_t last_wait_usec = 0; // Main thread blocked in the last _sync().
+	uint32_t worker_runs = 0, inline_runs = 0;
+	int worker_affinity_rc = 0;
+
+	void _sync();
+	// Script entry points of step()/build(): wait for a posted job first.
+	void _step_bind(float p_delta, const PackedVector4Array &p_brushes_from, const PackedVector4Array &p_brushes_to, int p_brush_count, const PackedVector4Array &p_bursts, int p_burst_count);
+	Array _build_bind(float p_time, const Vector3 &p_origin, const Vector3 &p_player, const Vector3 &p_camera, const Vector3 &p_light_dir, const Color &p_light, const Color &p_ambient);
+	void _run_job();
+	void _stop_worker();
+	static void _worker_entry(void *p_self);
+
 protected:
 	static void _bind_methods();
 
 public:
+	~FogFluidSim();
+
 	void setup(int p_resolution, float p_size);
 	int get_resolution() const { return res; }
-	void set_param(const StringName &p_name, float p_value) { params[p_name] = p_value; }
+	void set_param(const StringName &p_name, float p_value) {
+		_sync();
+		params[p_name] = p_value;
+	}
 	void set_params(const Dictionary &p_params);
 	void set_terrain_mask(uint32_t p_mask) { terrain_mask = p_mask; }
 	void set_noise(const PackedByteArray &p_luminance, int p_width, int p_height);
-	void set_cell(const Vector2i &p_cell) { cell = p_cell; }
+	void set_cell(const Vector2i &p_cell) {
+		_sync();
+		cell = p_cell;
+	}
 	Vector2i get_cell() const { return cell; }
 
 	// Terrain window: full bake, a few refreshed rows, or a scroll by whole
@@ -87,4 +138,14 @@ public:
 	PackedInt32Array make_indices() const;
 	PackedVector2Array make_uvs() const;
 	Dictionary get_timings() const;
+
+	// Async API. With async off, post_step_build() runs inline and
+	// take_result() returns its output, so scripts use one code path.
+	void set_async(bool p_enabled);
+	bool is_async() const { return async; }
+	void post_step_build(float p_delta, const PackedVector4Array &p_brushes_from, const PackedVector4Array &p_brushes_to, int p_brush_count, const PackedVector4Array &p_bursts, int p_burst_count,
+			float p_time, const Vector3 &p_origin, const Vector3 &p_player, const Vector3 &p_camera, const Vector3 &p_light_dir, const Color &p_light, const Color &p_ambient);
+	// Output of the last posted job ([vertex bytes, RGBA8 bytes]) or an
+	// empty Array when there is none since the previous call.
+	Array take_result();
 };

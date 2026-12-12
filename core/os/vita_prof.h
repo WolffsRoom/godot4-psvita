@@ -21,6 +21,25 @@ enum VitaProfSlot {
 
 extern uint64_t vita_prof_us[VITA_PROF_MAX];
 
+// Averages of the last finished 300-frame window, read by the "vita/*"
+// Performance custom monitors (in-game HUD) and printed as [vita-prof].
+struct VitaProfWindow {
+	uint32_t slot_us[VITA_PROF_MAX];
+	uint32_t frame_avg_us; // Wall time between main loop iterations.
+	uint32_t frame_max_us;
+	uint32_t physics_ticks_x100; // Physics ticks per frame, times 100.
+	uint32_t slow33; // Frames over 33.3 ms in the window.
+	uint32_t slow50; // Frames over 50 ms in the window.
+};
+extern VitaProfWindow vita_prof_window;
+
+// Opt-in per-node timing ("debug/vita/profile_nodes"): SceneTree times each
+// _process/_physics_process call and the main loop prints the slowest nodes
+// as [vita-prof-nodes] with every [vita-prof] line. Off by default because
+// it adds two clock reads per processed node.
+extern bool vita_prof_nodes_enabled;
+void vita_prof_node_report();
+
 struct VitaProfScope {
 	int slot;
 	uint64_t start;

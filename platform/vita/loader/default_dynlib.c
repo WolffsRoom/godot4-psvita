@@ -689,6 +689,8 @@ so_default_dynlib default_dynlib[] = {
   { "vita_gxm_light_mesh_create", (uintptr_t)&vita_gxm_light_mesh_create },
   { "vita_gxm_light_mesh_set_colors", (uintptr_t)&vita_gxm_light_mesh_set_colors },
   { "vita_gxm_light_mesh_draw", (uintptr_t)&vita_gxm_light_mesh_draw },
+  { "vita_gxm_light_triangles", (uintptr_t)&vita_gxm_light_triangles },
+  { "vita_gxm_shadow_triangles", (uintptr_t)&vita_gxm_shadow_triangles },
   { "vita_gxm_canvas_screen_begin", (uintptr_t)&vita_gxm_canvas_screen_begin },
   { "vita_gxm_canvas_screen_snapshot", (uintptr_t)&vita_gxm_canvas_screen_snapshot },
   { "vita_gxm_canvas_shader_compiler_enabled", (uintptr_t)&vita_gxm_canvas_shader_compiler_enabled },

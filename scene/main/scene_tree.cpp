@@ -42,6 +42,14 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
+#include "core/os/vita_prof.h"
+#ifdef VITA_ENABLED
+#include "core/object/script_language.h"
+#include "core/templates/hash_map.h"
+#include "core/templates/local_vector.h"
+
+#include <cstdio>
+#endif
 #include "scene/animation/tween.h"
 #include "scene/debugger/scene_debugger.h"
 #include "scene/gui/control.h"
@@ -1174,6 +1182,68 @@ bool SceneTree::is_suspended() const {
 	return suspended;
 }
 
+#ifdef VITA_ENABLED
+bool vita_prof_nodes_enabled = false;
+
+namespace {
+struct VitaNodeCost {
+	ObjectID id;
+	uint64_t process_us = 0;
+	uint64_t physics_us = 0;
+	uint32_t calls = 0;
+};
+// Small open table keyed by node; nodes are few in the games we profile.
+LocalVector<VitaNodeCost> vita_node_costs;
+HashMap<ObjectID, uint32_t> vita_node_index;
+
+void vita_prof_node_add(Node *p_node, uint64_t p_us, bool p_physics) {
+	const ObjectID id = p_node->get_instance_id();
+	uint32_t *index = vita_node_index.getptr(id);
+	if (!index) {
+		if (vita_node_costs.size() >= 512) {
+			return;
+		}
+		vita_node_costs.push_back(VitaNodeCost());
+		vita_node_costs[vita_node_costs.size() - 1].id = id;
+		index = &vita_node_index.insert(id, vita_node_costs.size() - 1)->value;
+	}
+	VitaNodeCost &cost = vita_node_costs[*index];
+	(p_physics ? cost.physics_us : cost.process_us) += p_us;
+	cost.calls++;
+}
+} // namespace
+
+void vita_prof_node_report() {
+	if (!vita_prof_nodes_enabled || vita_node_costs.is_empty()) {
+		return;
+	}
+	struct ByTotal {
+		_FORCE_INLINE_ bool operator()(const VitaNodeCost &a, const VitaNodeCost &b) const {
+			return a.process_us + a.physics_us > b.process_us + b.physics_us;
+		}
+	};
+	vita_node_costs.sort_custom<ByTotal>();
+	// The window is 300 frames; print microseconds per frame.
+	const uint32_t count = MIN(vita_node_costs.size(), 8u);
+	for (uint32_t i = 0; i < count; i++) {
+		const VitaNodeCost &cost = vita_node_costs[i];
+		Node *node = ObjectDB::get_instance<Node>(cost.id);
+		String label = node ? String(node->get_name()) : String("<freed>");
+		if (node) {
+			Ref<Script> script = node->get_script();
+			if (script.is_valid()) {
+				label += " (" + script->get_path().get_file() + ")";
+			}
+		}
+		fprintf(stderr, "[vita-prof-nodes] #%u %s process_us=%u physics_us=%u calls=%u\n", i + 1, label.utf8().get_data(),
+				unsigned(cost.process_us / 300), unsigned(cost.physics_us / 300), unsigned(cost.calls));
+	}
+	fflush(stderr);
+	vita_node_costs.clear();
+	vita_node_index.clear();
+}
+#endif
+
 void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 	// When reading this function, keep in mind that this code must work in a way where
 	// if any node is removed, this needs to continue working.
@@ -1215,6 +1285,9 @@ void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 			continue;
 		}
 
+#ifdef VITA_ENABLED
+		const uint64_t vita_node_begin = vita_prof_nodes_enabled ? OS::get_singleton()->get_ticks_usec() : 0;
+#endif
 		if (p_physics) {
 			if (n->is_physics_processing_internal()) {
 				n->notification(Node::NOTIFICATION_INTERNAL_PHYSICS_PROCESS);
@@ -1230,6 +1303,11 @@ void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 				n->notification(Node::NOTIFICATION_PROCESS);
 			}
 		}
+#ifdef VITA_ENABLED
+		if (vita_prof_nodes_enabled && !nodes_removed_on_group_call.has(n)) {
+			vita_prof_node_add(n, OS::get_singleton()->get_ticks_usec() - vita_node_begin, p_physics);
+		}
+#endif
 	}
 
 	p_group->call_queue.flush(); // Flush messages also after processing (for potential deferred calls).
@@ -2047,6 +2125,14 @@ SceneTree::SceneTree() {
 	if (singleton == nullptr) {
 		singleton = this;
 	}
+	// Godot 4 Vita: per-node timing on the console (see core/os/vita_prof.h).
+	// Defined on every platform so the editor shows it in Project Settings.
+	const bool profile_nodes = GLOBAL_DEF("debug/vita/profile_nodes", false);
+#ifdef VITA_ENABLED
+	vita_prof_nodes_enabled = profile_nodes;
+#else
+	(void)profile_nodes;
+#endif
 	debug_collisions_color = GLOBAL_DEF("debug/shapes/collision/shape_color", Color(0.0, 0.6, 0.7, 0.42));
 	debug_collision_contact_color = GLOBAL_DEF("debug/shapes/collision/contact_color", Color(1.0, 0.2, 0.1, 0.8));
 	debug_paths_color = GLOBAL_DEF("debug/shapes/paths/geometry_color", Color(0.1, 1.0, 0.7, 0.4));

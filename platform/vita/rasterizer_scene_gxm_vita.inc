@@ -11,6 +11,7 @@
 #include "core/templates/hashfuncs.h"
 #include "core/templates/sort_array.h"
 #include "gxm_camera_lod.h"
+#include "gxm_shadow_projection.h"
 #include "scene/3d/physics/static_body_3d.h"
 #include "scene/main/scene_tree.h"
 #include "scene/main/window.h"
@@ -670,6 +671,12 @@ class GXMScene : public RasterizerSceneDummy {
         };
     };
     LocalVector<TransparentDraw> transparent_draws;
+    struct ProjectedShadow {
+        Vector<float> xyz;
+        float matrix[16];
+        uint32_t color = 0x70000000u;
+    };
+    LocalVector<ProjectedShadow> projected_shadows;
     struct DrawCandidate {
         Instance *instance = nullptr;
         float center_distance = 0.0f;
@@ -731,7 +738,7 @@ class GXMScene : public RasterizerSceneDummy {
     // dereferenced, so a freed instance cannot be touched through this set.
     HashSet<Instance *> drawn_last, drawn_now;
     // Reused CPU skinning buffers.
-    Vector<Vector3> skinned_positions;
+    Vector<Vector3> skinned_positions, skinned_normals;
     Vector<float> batch_xyz, batch_uv;
 
     // Skinned geometry flattened per instance surface. Re-skinned only when
@@ -741,6 +748,8 @@ class GXMScene : public RasterizerSceneDummy {
         uint64_t version = 0;
         unsigned frame = 0;
         Vector<float> xyz, uv;
+        Vector<uint32_t> light;
+        Vector<float> shadow_xyz;
     };
     HashMap<Instance *, HashMap<int, SkinCache>> skin_cache;
 
@@ -958,6 +967,20 @@ class GXMScene : public RasterizerSceneDummy {
         // deliberate choice: StandardMaterial3D defaults to linear + mipmaps.
         bool linear = false;
         bool unshaded = false; // render_mode unshaded: no scene light on it.
+        // Godot Zelda 3D and similar sprite-rigged games use an atlas shader
+        // instead of Sprite3D.  Keep this fallback in the renderer so games do
+        // not need their original shader or scenes rewritten for Vita.
+        bool sprite_sheet = false;
+        int hframes = 1;
+        int vframes = 1;
+        int frame_offset = 0;
+        int sprite_frame = 0;
+        bool reverse = false;
+        bool flip_h = false;
+        bool flip_v = false;
+        bool directional = true;
+        float opacity = 1.0f;
+        Vector3 modulate = Vector3(1, 1, 1);
     };
     HashMap<RID, MaterialInfo> material_cache;
     const MaterialInfo &material_info(RID material) {
@@ -965,7 +988,7 @@ class GXMScene : public RasterizerSceneDummy {
         MaterialInfo *info = material_cache.getptr(material);
         if (info && info->version == version) return *info;
         static const char *const albedo_names[] = { "albedo", "albedo_color", "color", nullptr };
-        static const char *const texture_names[] = { "texture_albedo", "albedo_texture", "texture", "main_texture", nullptr };
+        static const char *const texture_names[] = { "texture_albedo", "albedo_texture", "texture", "main_texture", "spritesheet", nullptr };
         static const StringName sparkle_name("sparkle_color"), size_name("size"), speed_name("pulse_speed"),
                 emission_name("emission"), energy_name("emission_energy_multiplier");
         MaterialInfo value;
@@ -973,6 +996,33 @@ class GXMScene : public RasterizerSceneDummy {
         Variant albedo = material_param(material, albedo_names);
         if (albedo.get_type() == Variant::COLOR) value.albedo = albedo;
         value.texture = material_param(material, texture_names);
+        {
+            Variant sprite_texture = materials->material_get_param(material, StringName("spritesheet"));
+            value.sprite_sheet = sprite_texture.get_type() == Variant::RID;
+            if (value.sprite_sheet) {
+                value.texture = sprite_texture;
+                Variant p = materials->material_get_param(material, StringName("hframes"));
+                if (p.get_type() == Variant::INT) value.hframes = MAX(int(p), 1);
+                p = materials->material_get_param(material, StringName("vframes"));
+                if (p.get_type() == Variant::INT) value.vframes = MAX(int(p), 1);
+                p = materials->material_get_param(material, StringName("frame_offset"));
+                if (p.get_type() == Variant::INT) value.frame_offset = int(p);
+                p = materials->material_get_param(material, StringName("sprite_frame"));
+                if (p.get_type() == Variant::INT) value.sprite_frame = int(p);
+                p = materials->material_get_param(material, StringName("reverse"));
+                if (p.get_type() == Variant::BOOL) value.reverse = bool(p);
+                p = materials->material_get_param(material, StringName("flip_h"));
+                if (p.get_type() == Variant::BOOL) value.flip_h = bool(p);
+                p = materials->material_get_param(material, StringName("flip_v"));
+                if (p.get_type() == Variant::BOOL) value.flip_v = bool(p);
+                p = materials->material_get_param(material, StringName("directional"));
+                if (p.get_type() == Variant::BOOL) value.directional = bool(p);
+                p = materials->material_get_param(material, StringName("opacity"));
+                if (p.get_type() == Variant::FLOAT || p.get_type() == Variant::INT) value.opacity = CLAMP(float(p), 0.0f, 1.0f);
+                p = materials->material_get_param(material, StringName("modulate"));
+                if (p.get_type() == Variant::VECTOR3) value.modulate = p;
+            }
+        }
         Variant sparkle = materials->material_get_param(material, sparkle_name);
         if (sparkle.get_type() == Variant::COLOR) {
             value.sparkle = true;
@@ -1002,6 +1052,38 @@ class GXMScene : public RasterizerSceneDummy {
         }
         if (material_cache.size() > 4096) material_cache.clear();
         return material_cache.insert(material, value)->value;
+    }
+
+    int sprite_sheet_frame(const MaterialInfo &material, const Instance *instance, const Vector3 &camera_position) const {
+        const int count = MAX(material.hframes * material.vframes, 1);
+        int frame = material.sprite_frame;
+        if (material.directional) {
+            const Vector3 delta = camera_position - instance->transform.origin;
+            const Vector3 forward = instance->transform.basis.get_column(2);
+            float theta = Math::atan2(delta.x, delta.z) - Math::atan2(forward.x, forward.z);
+            const float full = float(Math::TAU);
+            theta = Math::fmod(theta + full + full / float(count) * 0.5f, full);
+            if (theta < 0.0f) theta += full;
+            frame = int(Math::floor(theta / full * float(count)));
+            if (material.reverse) frame = -frame;
+            frame += material.frame_offset;
+        }
+        frame %= count;
+        return frame < 0 ? frame + count : frame;
+    }
+
+    void sprite_sheet_uv(const MaterialInfo &material, int frame, const Vector<float> &source, Vector<float> &output) const {
+        output.resize(source.size());
+        const int column = frame % material.hframes;
+        const int row = frame / material.hframes;
+        float *dst = output.ptrw();
+        const float *src = source.ptr();
+        for (int i = 0; i + 1 < source.size(); i += 2) {
+            float u = material.flip_h ? 1.0f - src[i] : src[i];
+            float v = material.flip_v ? 1.0f - src[i + 1] : src[i + 1];
+            dst[i] = (u + float(column)) / float(material.hframes);
+            dst[i + 1] = (v + float(row)) / float(material.vframes);
+        }
     }
 
     // StandardMaterial names first, then the uniform names used by the
@@ -1124,6 +1206,8 @@ public:
         bool bloom = bool(settings->get_setting("rendering/vita/bloom", true));
         float bloom_strength = CLAMP(float(settings->get_setting("rendering/vita/bloom_strength", 0.8f)), 0.0f, 1.5f);
         bool vertex_lighting = lighting && bool(settings->get_setting("rendering/vita/vertex_lighting", true)) && vita_gxm_vertex_lighting_available();
+        bool static_vertex_lighting = bool(settings->get_setting("rendering/vita/static_vertex_lighting", true));
+        bool skinned_vertex_lighting = bool(settings->get_setting("rendering/vita/skinned_vertex_lighting", true));
         // The multiplicative vertex-light pass roughly doubles the draw cost
         // of a surface. Reserve it for geometry where the Vita display can
         // actually show the extra gradient; distant/small objects retain the
@@ -1133,6 +1217,7 @@ public:
         unsigned vertex_budget = CLAMP(int(settings->get_setting("rendering/vita/vertex_lighting_vertex_budget", 3000)), 0, 12000);
         unsigned lit_draws = 0;
         shadow_rays_left = lighting ? int(settings->get_setting("rendering/vita/shadow_rays", 96)) : 0;
+        bool projected_shadow_enabled = lighting && shadow_rays_left > 0 && bool(settings->get_setting("rendering/vita/projected_shadows", true));
         shadow_rays_cast = 0;
         space_state = nullptr;
         if (shadow_rays_left > 0) {
@@ -1209,6 +1294,7 @@ public:
         view_forward.y = 0.0f;
         view_forward = view_forward.length_squared() > 0.0001f ? view_forward.normalized() : -camera->main_transform.basis.get_column(2);
         transparent_draws.clear();
+        projected_shadows.clear();
         drawn_now.clear();
         unsigned structural_drawn = 0, skinned_drawn = 0;
         uint64_t skinned_us = 0;
@@ -1238,6 +1324,39 @@ public:
             Color light_color = lighting ? instance_light(instance, ambient, light_floor, camera->main_transform.origin, brightness, distance_darkening) :
                     Color(MIN(brightness, 1.0f), MIN(brightness, 1.0f), MIN(brightness, 1.0f), 1.0f);
             const Vector<Transform3D> *bones = meshes->owns_skeleton(instance->skeleton) ? meshes->skeleton_bones(instance->skeleton) : nullptr;
+            // Find the receiver once per instance. The actual mesh triangles
+            // are projected below; unlike the old convex hull this preserves
+            // arms, legs and concave gaps in the silhouette.
+            bool casts_projected_shadow = false;
+            float projected_ground_y = 0.0f;
+            Vector3 projected_direction;
+            if (projected_shadow_enabled && space_state && (bones || (!structural && draw_candidates[i].radius < 3.5f)) && shadow_rays_left > 0) {
+                const ActiveLight *sun = nullptr;
+                for (const ActiveLight &candidate : active_lights) {
+                    if (candidate.type == RSE::LIGHT_DIRECTIONAL) { sun = &candidate; break; }
+                }
+                if (sun) {
+                    Vector3 center = instance->world_bounds.get_center();
+                    PhysicsServer3DTypes::RayParameters ray;
+                    ray.from = Vector3(center.x, instance->world_bounds.position.y + 0.2f, center.z);
+                    ray.to = ray.from + Vector3(0, -6.0f, 0);
+                    PhysicsServer3DTypes::RayResult hit;
+                    bool ground_found = false;
+                    for (int attempt = 0; attempt < 4 && shadow_rays_left > 0; attempt++) {
+                        shadow_rays_left--;
+                        shadow_rays_cast++;
+                        if (!space_state->intersect_ray(ray, hit)) break;
+                        if (Object::cast_to<StaticBody3D>(hit.collider)) { ground_found = true; break; }
+                        ray.exclude.insert(hit.rid);
+                    }
+                    Transform3D inverse = instance->transform.affine_inverse();
+                    projected_direction = inverse.basis.xform(sun->direction).normalized();
+                    if (ground_found && Math::abs(projected_direction.y) > 0.08f) {
+                        projected_ground_y = inverse.xform(hit.position).y + 0.016f;
+                        casts_projected_shadow = true;
+                    }
+                }
+            }
             uint64_t skin_started = bones ? OS::get_singleton()->get_ticks_usec() : 0;
             for (int s = 0; s < info.surfaces.size(); s++) {
                 const GXMMeshStorage::SurfaceInfo &surface = info.surfaces[s];
@@ -1258,6 +1377,12 @@ public:
                     continue;
                 }
                 Color color = material_props.albedo;
+                if (material_props.sprite_sheet) {
+                    color.r *= material_props.modulate.x;
+                    color.g *= material_props.modulate.y;
+                    color.b *= material_props.modulate.z;
+                    color.a *= material_props.opacity;
+                }
                 const Variant &tex = material_props.texture;
                 // First use of a texture uploads it to CDRAM inside get_gpu();
                 // count that like a geometry build, not as steady submission.
@@ -1270,9 +1395,11 @@ public:
                 // carries the distance fade. Far, skinned or transparent
                 // surfaces keep the cheaper per-object tint.
                 float apparent_radius = draw_candidates[i].radius / MAX(draw_candidates[i].center_distance, 0.25f);
-                bool vertex_lit = vertex_lighting && !bones && color.a > 0.99f && !material_props.unshaded &&
+                bool wants_vertex_light = vertex_lighting && color.a > 0.99f && !material_props.unshaded &&
                         draw_candidates[i].center_distance <= vertex_light_distance && apparent_radius >= vertex_light_min_radius &&
                         !(tex.get_type() == Variant::RID && textures->texture_has_alpha(tex));
+                bool vertex_lit = wants_vertex_light && !bones && static_vertex_lighting;
+                bool skinned_vertex_lit = wants_vertex_light && bones && skinned_vertex_lighting;
                 const GXMMeshStorage::FlatSurface *flat = nullptr;
                 if (!bones) {
                     flat = meshes->get_flat(instance->mesh, s, PackedVector3Array(), PackedVector2Array(), PackedInt32Array());
@@ -1301,12 +1428,37 @@ public:
                         build_us += OS::get_singleton()->get_ticks_usec() - build_started;
                     }
                 }
+                // Project the real flattened triangles instead of a convex
+                // bounds hull. Concave gaps (arms, legs and spaces between
+                // props) therefore remain visible in the floor silhouette.
+                if (casts_projected_shadow && !bones && flat) {
+                    const GXMMeshStorage::FlatSurface *geometry = meshes->get_flat_geometry(instance->mesh, s);
+                    if (geometry && geometry->positions.size() == int(geometry->count)) {
+                        ProjectedShadow shadow;
+                        shadow.xyz.resize(geometry->count * 3);
+                        float *out = shadow.xyz.ptrw();
+                        for (unsigned vertex = 0; vertex < geometry->count; vertex++) {
+                            const Vector3 &p = geometry->positions[vertex];
+                            float distance = (projected_ground_y - p.y) / projected_direction.y;
+                            out[vertex * 3] = p.x + projected_direction.x * distance;
+                            out[vertex * 3 + 1] = projected_ground_y;
+                            out[vertex * 3 + 2] = p.z + projected_direction.z * distance;
+                        }
+                        memcpy(shadow.matrix, matrix, sizeof(matrix));
+                        shadow.color = 0x5005070au;
+                        projected_shadows.push_back(shadow);
+                    }
+                }
+                Vector<float> sprite_uv;
+                if (material_props.sprite_sheet && flat) {
+                    sprite_sheet_uv(material_props, sprite_sheet_frame(material_props, instance, camera->main_transform.origin), flat->uv, sprite_uv);
+                }
                 LitSurface *lit = vertex_lit && flat && flat->gpu ? get_lit_surface(instance, s, flat->count, vertex_budget, build_us) : nullptr;
                 // Until the vertex colors exist, draw once with the tint.
                 bool lit_ready = lit && lit->gpu;
-                float tint_r = lit_ready ? instance_fade : light_color.r;
-                float tint_g = lit_ready ? instance_fade : light_color.g;
-                float tint_b = lit_ready ? instance_fade : light_color.b;
+                float tint_r = (lit_ready || skinned_vertex_lit) ? instance_fade : light_color.r;
+                float tint_g = (lit_ready || skinned_vertex_lit) ? instance_fade : light_color.g;
+                float tint_b = (lit_ready || skinned_vertex_lit) ? instance_fade : light_color.b;
                 if (material_props.unshaded) tint_r = tint_g = tint_b = 1.0f;
                 color.r *= tint_r;
                 color.g *= tint_g;
@@ -1342,10 +1494,10 @@ public:
                 bool transparent = color.a < 0.99f || (tex.get_type() == Variant::RID && textures->texture_has_alpha(tex));
                 if (transparent && !bones && flat) {
                     TransparentDraw deferred;
-                    deferred.mesh = flat->gpu;
-                    if (!flat->gpu) {
+                    deferred.mesh = material_props.sprite_sheet ? nullptr : flat->gpu;
+                    if (!deferred.mesh) {
                         deferred.xyz = flat->xyz;
-                        deferred.uv = flat->uv;
+                        deferred.uv = material_props.sprite_sheet ? sprite_uv : flat->uv;
                     }
                     deferred.texture = gpu;
                     memcpy(deferred.matrix, matrix, sizeof(matrix));
@@ -1358,7 +1510,7 @@ public:
                     continue;
                 }
                 if (!bones) {
-                    if (flat && flat->gpu) {
+                    if (flat && flat->gpu && !material_props.sprite_sheet) {
                         if (vita_gxm_mesh_draw(flat->gpu, gpu, matrix, gxm_color(color))) triangles += flat->count / 3;
                         attempted += flat->count / 3;
                         if (lit_ready && vita_gxm_light_mesh_draw(lit->gpu, matrix)) lit_draws++;
@@ -1366,9 +1518,10 @@ public:
                     }
                     if (flat) {
                         unsigned available = unsigned(flat->xyz.size() / 9) * 3;
+                        const Vector<float> &draw_flat_uv = material_props.sprite_sheet ? sprite_uv : flat->uv;
                         for (unsigned offset = 0; offset < available; offset += 3072) {
                             unsigned batch = MIN(3072u, available - offset);
-                            if (vita_gxm_triangles3d(gpu, flat->xyz.ptr() + offset * 3, flat->uv.ptr() + offset * 2, batch, matrix, gxm_color(color))) triangles += batch / 3;
+                            if (vita_gxm_triangles3d(gpu, flat->xyz.ptr() + offset * 3, draw_flat_uv.ptr() + offset * 2, batch, matrix, gxm_color(color))) triangles += batch / 3;
                         }
                         attempted += available / 3;
                         continue;
@@ -1380,9 +1533,11 @@ public:
                     Array arrays = meshes->get_decoded(instance->mesh, s);
                     if (arrays.is_empty()) continue;
                     PackedVector3Array positions = arrays[RSE::ARRAY_VERTEX];
+                    PackedVector3Array normals = arrays[RSE::ARRAY_NORMAL];
                     PackedVector2Array uvs = arrays[RSE::ARRAY_TEX_UV];
                     PackedInt32Array indices = arrays[RSE::ARRAY_INDEX];
                     const Vector3 *vertex_data = positions.ptr();
+                    const Vector3 *normal_data = normals.size() == positions.size() ? normals.ptr() : nullptr;
                     int vertex_count = positions.size();
                     if (bones && vertex_count) {
                         // CPU skinning into a reused buffer: no copy-on-write of the
@@ -1392,7 +1547,9 @@ public:
                         int influences = bone_ids.size() == weights.size() ? bone_ids.size() / vertex_count : 0;
                         if (influences == 4 || influences == 8) {
                             skinned_positions.resize(vertex_count);
+                            if (normal_data) skinned_normals.resize(vertex_count);
                             Vector3 *posed = skinned_positions.ptrw();
+                            Vector3 *posed_normals = normal_data ? skinned_normals.ptrw() : nullptr;
                             const int32_t *ids = bone_ids.ptr();
                             const float *w = weights.ptr();
                             const Transform3D *pose = bones->ptr();
@@ -1401,17 +1558,22 @@ public:
                                 Vector3 sum;
                                 float total = 0;
                                 const Vector3 &rest = vertex_data[vertex];
+                                const Vector3 rest_normal = normal_data ? normal_data[vertex] : Vector3();
+                                Vector3 normal_sum;
                                 for (int k = 0; k < influences; k++) {
                                     int offset = vertex * influences + k;
                                     float weight = w[offset];
                                     int bone = ids[offset];
                                     if (weight <= 0 || bone < 0 || bone >= bone_count) continue;
                                     sum += pose[bone].xform(rest) * weight;
+                                    if (posed_normals) normal_sum += pose[bone].basis.xform(rest_normal) * weight;
                                     total += weight;
                                 }
                                 posed[vertex] = total > 0 ? sum / total : rest;
+                                if (posed_normals) posed_normals[vertex] = total > 0 ? (normal_sum / total).normalized() : rest_normal;
                             }
                             vertex_data = posed;
+                            if (posed_normals) normal_data = posed_normals;
                         }
                     }
                     int count = indices.is_empty() ? vertex_count : indices.size();
@@ -1423,10 +1585,13 @@ public:
                     // buffer (static geometry the arena/CPU cache could not hold).
                     Vector<float> &out_xyz = cache ? cache->xyz : batch_xyz;
                     Vector<float> &out_uv = cache ? cache->uv : batch_uv;
+                    Vector<uint32_t> &out_light = cache ? cache->light : lit_colors;
                     out_xyz.resize(count * 3);
                     out_uv.resize(count * 2);
+                    if (skinned_vertex_lit) out_light.resize(count);
                     float *bxyz = out_xyz.ptrw();
                     float *buv = out_uv.ptrw();
+                    uint32_t *blight = skinned_vertex_lit ? out_light.ptrw() : nullptr;
                     int written = 0;
                     for (int i = 0; i < count; i++) {
                         int index = indices.is_empty() ? i : index_data[i];
@@ -1436,26 +1601,94 @@ public:
                         bxyz[written * 3 + 2] = vertex_data[index].z;
                         buv[written * 2] = index < uv_count ? uv_data[index].x : 0;
                         buv[written * 2 + 1] = index < uv_count ? uv_data[index].y : 0;
+                        if (blight) {
+                            Vector3 world = instance->transform.xform(vertex_data[index]);
+                            Vector3 normal = normal_data ? instance->transform.basis.xform(normal_data[index]).normalized() : Vector3();
+                            Color sum = lit_base;
+                            for (const ActiveLight &light : active_lights) {
+                                if (!(light.cull_mask & instance->layers)) continue;
+                                if (light.type == RSE::LIGHT_DIRECTIONAL) {
+                                    float facing = normal_data ? MAX(normal.dot(-light.direction), 0.0f) * 0.85f + 0.15f : 0.6f;
+                                    sum += light.color * facing;
+                                    continue;
+                                }
+                                Vector3 offset = light.position - world;
+                                float distance = offset.length();
+                                if (distance >= light.range) continue;
+                                float falloff = 1.0f - distance / light.range;
+                                if (Math::abs(light.attenuation - 1.0f) >= 0.01f) falloff = Math::pow(falloff, MAX(light.attenuation, 0.25f));
+                                Vector3 direction = distance > 0.001f ? offset / distance : Vector3(0, 1, 0);
+                                if (light.type == RSE::LIGHT_SPOT) {
+                                    float cosine = (-direction).dot(light.direction);
+                                    if (cosine < light.spot_cos) continue;
+                                    falloff *= CLAMP((cosine - light.spot_cos) / MAX(1.0f - light.spot_cos, 0.001f) * 4.0f, 0.0f, 1.0f);
+                                }
+                                float facing = normal_data ? MAX(normal.dot(direction), 0.0f) * 0.85f + 0.15f : 1.0f;
+                                sum += light.color * (falloff * facing);
+                            }
+                            uint32_t r = uint32_t(CLAMP(sum.r * lit_gain * 0.5f, 0.0f, 1.0f) * 255.0f);
+                            uint32_t g = uint32_t(CLAMP(sum.g * lit_gain * 0.5f, 0.0f, 1.0f) * 255.0f);
+                            uint32_t b = uint32_t(CLAMP(sum.b * lit_gain * 0.5f, 0.0f, 1.0f) * 255.0f);
+                            blight[written] = r | (g << 8) | (b << 16) | 0xff000000u;
+                        }
                         written++;
                     }
                     if (cache) {
+                        cache->shadow_xyz.clear();
+                        if (casts_projected_shadow && count > 0) {
+                            cache->shadow_xyz.resize(count * 3);
+                            if (!gxm_shadow_project_triangles(bxyz, unsigned(count), projected_direction.x,
+                                        projected_direction.y, projected_direction.z, projected_ground_y,
+                                        cache->shadow_xyz.ptrw())) {
+                                cache->shadow_xyz.clear();
+                            }
+                        }
                         cache->version = version;
                         cache->frame = frames;
                     }
                 }
                 const Vector<float> &draw_xyz = cache ? cache->xyz : batch_xyz;
                 const Vector<float> &draw_uv = cache ? cache->uv : batch_uv;
+                const Vector<uint32_t> &draw_light = cache ? cache->light : lit_colors;
+                Vector<float> sprite_draw_uv;
+                const Vector<float> *effective_draw_uv = &draw_uv;
+                if (material_props.sprite_sheet) {
+                    sprite_sheet_uv(material_props, sprite_sheet_frame(material_props, instance, camera->main_transform.origin), draw_uv, sprite_draw_uv);
+                    effective_draw_uv = &sprite_draw_uv;
+                }
                 unsigned available = unsigned(draw_xyz.size() / 9) * 3;
                 for (unsigned offset = 0; offset < available; offset += 3072) {
                     unsigned batch = MIN(3072u, available - offset);
-                    if (vita_gxm_triangles3d(gpu, draw_xyz.ptr() + offset * 3, draw_uv.ptr() + offset * 2, batch, matrix, gxm_color(color))) triangles += batch / 3;
+                    if (vita_gxm_triangles3d(gpu, draw_xyz.ptr() + offset * 3, effective_draw_uv->ptr() + offset * 2, batch, matrix, gxm_color(color))) triangles += batch / 3;
+                    if (skinned_vertex_lit && draw_light.size() >= int(offset + batch) &&
+                            vita_gxm_light_triangles(draw_xyz.ptr() + offset * 3, draw_light.ptr() + offset, batch, matrix)) lit_draws++;
                 }
                 attempted += available / 3;
+                if (casts_projected_shadow && cache && !cache->shadow_xyz.is_empty()) {
+                    ProjectedShadow shadow;
+                    shadow.xyz = cache->shadow_xyz;
+                    memcpy(shadow.matrix, matrix, sizeof(matrix));
+                    shadow.color = 0x6805070au;
+                    projected_shadows.push_back(shadow);
+                }
             }
             if (bones) {
                 skinned_drawn++;
                 skinned_us += OS::get_singleton()->get_ticks_usec() - skin_started;
             }
+        }
+        unsigned projected_shadow_draws = 0;
+        if (projected_shadows.size()) {
+            vita_gxm_depth_write(0);
+            for (uint32_t i = 0; i < projected_shadows.size(); i++) {
+                const ProjectedShadow &shadow = projected_shadows[i];
+                unsigned count = unsigned(shadow.xyz.size() / 3);
+                for (unsigned offset = 0; offset < count; offset += 3072) {
+                    unsigned batch = MIN(3072u, count - offset);
+                    if (vita_gxm_shadow_triangles(shadow.xyz.ptr() + offset * 3, batch, shadow.matrix, shadow.color)) projected_shadow_draws++;
+                }
+            }
+            vita_gxm_depth_write(1);
         }
         // Transparent pass, far to near, depth-tested but not depth-written.
         unsigned transparent_drawn = 0;
@@ -1609,8 +1842,8 @@ public:
             adaptive_triangle_budget = MIN(configured_budget, adaptive_triangle_budget + 1000);
         }
         if (frames++ < 8 || frames % 300 == 0) {
-            fprintf(stderr, "[gxm3d] frame=%u visible_instances=%llu candidates=%u drawn=%u structural=%u skinned=%u skinned_us=%llu lights=%u decals=%u glows=%u lit=%u rays=%u distance_culled=%u submitted_triangles=%u budget=%u cpu_submit_us=%llu avg_submit_us=%u avg_gpu_wait_us=%u build_us=%u arena_kb=%u invalidations=%u\n",
-                    frames, (unsigned long long)instances.size(), (unsigned int)draw_candidates.size(), (unsigned int)drawn_last.size(), structural_drawn, skinned_drawn, (unsigned long long)skinned_us, (unsigned int)active_lights.size(), decals_drawn, glows_drawn, lit_draws, shadow_rays_cast,
+            fprintf(stderr, "[gxm3d] frame=%u visible_instances=%llu candidates=%u drawn=%u structural=%u skinned=%u skinned_us=%llu lights=%u decals=%u projected=%u glows=%u lit=%u rays=%u distance_culled=%u submitted_triangles=%u budget=%u cpu_submit_us=%llu avg_submit_us=%u avg_gpu_wait_us=%u build_us=%u arena_kb=%u invalidations=%u\n",
+                    frames, (unsigned long long)instances.size(), (unsigned int)draw_candidates.size(), (unsigned int)drawn_last.size(), structural_drawn, skinned_drawn, (unsigned long long)skinned_us, (unsigned int)active_lights.size(), decals_drawn, projected_shadow_draws, glows_drawn, lit_draws, shadow_rays_cast,
                     distance_culled, triangles, budget, (unsigned long long)submit_us, (unsigned int)submit_average_us, (unsigned int)gpu_wait_average_us, (unsigned int)build_us, vita_gxm_mesh_arena_used() / 1024, meshes->invalidations);
             fflush(stderr);
         }

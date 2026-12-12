@@ -8,6 +8,10 @@
 #include "servers/physics_3d/direct_states/physics_direct_space_state_3d.h"
 #include "servers/physics_3d/physics_server_3d_types.h"
 
+#ifdef VITA_ENABLED
+#include <psp2/kernel/threadmgr.h>
+#endif
+
 static const float NO_GROUND = -1e4f;
 static const float NO_BODY = 1e9f;
 
@@ -29,12 +33,14 @@ float FogFluidSim::p(const StringName &p_name, float p_default) const {
 }
 
 void FogFluidSim::set_params(const Dictionary &p_params) {
+	_sync();
 	for (const KeyValue<Variant, Variant> &kv : p_params) {
 		params[StringName(kv.key)] = float(kv.value);
 	}
 }
 
 void FogFluidSim::setup(int p_resolution, float p_size) {
+	_sync();
 	res = CLAMP(p_resolution, 8, 256);
 	size = MAX(p_size, 0.01f);
 	const uint32_t count = uint32_t(res * res);
@@ -61,6 +67,7 @@ void FogFluidSim::setup(int p_resolution, float p_size) {
 }
 
 void FogFluidSim::set_noise(const PackedByteArray &p_luminance, int p_width, int p_height) {
+	_sync();
 	ERR_FAIL_COND(p_width <= 0 || p_height <= 0 || p_luminance.size() < p_width * p_height);
 	noise_w = p_width;
 	noise_h = p_height;
@@ -244,6 +251,7 @@ void FogFluidSim::bake_texel(PhysicsDirectSpaceState3D *p_space, int p_x, int p_
 }
 
 void FogFluidSim::bake_rows(PhysicsDirectSpaceState3D *p_space, int p_first_row, int p_rows, float p_node_y, float p_max_surface_height, float p_max_depth) {
+	_sync();
 	ERR_FAIL_NULL(p_space);
 	if (!res) {
 		return;
@@ -261,6 +269,7 @@ void FogFluidSim::bake_rows(PhysicsDirectSpaceState3D *p_space, int p_first_row,
 // Moves the window by whole texels: terrain and simulation keep their overlap,
 // only the new terrain strips are raycast and new fog cells start at rest.
 void FogFluidSim::shift(PhysicsDirectSpaceState3D *p_space, const Vector2i &p_delta, float p_node_y, float p_max_surface_height, float p_max_depth) {
+	_sync();
 	ERR_FAIL_NULL(p_space);
 	if (!res || p_delta == Vector2i()) {
 		return;
@@ -306,6 +315,7 @@ void FogFluidSim::shift(PhysicsDirectSpaceState3D *p_space, const Vector2i &p_de
 }
 
 void FogFluidSim::clear_bodies() {
+	_sync();
 	for (uint32_t i = 0; i < mask_bottom.size(); i++) {
 		mask_bottom[i] = NO_BODY;
 	}
@@ -314,6 +324,7 @@ void FogFluidSim::clear_bodies() {
 // Stands in for the mask camera: the body's footprint (box or ellipse of its
 // world bounds) records the height of its lowest surface.
 void FogFluidSim::add_body(const AABB &p_world_bounds, bool p_round) {
+	_sync();
 	if (!res) {
 		return;
 	}
@@ -829,7 +840,133 @@ Dictionary FogFluidSim::get_timings() const {
 	d["step_usec"] = last_step_usec;
 	d["build_usec"] = last_build_usec;
 	d["bake_usec"] = last_bake_usec;
+	d["wait_usec"] = last_wait_usec;
+	d["async"] = async;
+	d["worker_runs"] = worker_runs;
+	d["inline_runs"] = inline_runs;
+	d["worker_affinity_rc"] = worker_affinity_rc;
 	return d;
+}
+
+FogFluidSim::~FogFluidSim() {
+	_stop_worker();
+}
+
+void FogFluidSim::_run_job() {
+	step(job.delta, job.brushes_from, job.brushes_to, job.brush_count, job.bursts, job.burst_count);
+	job_result = build(job.time, job.origin, job.player, job.camera, job.light_dir, job.light, job.ambient);
+}
+
+void FogFluidSim::_step_bind(float p_delta, const PackedVector4Array &p_brushes_from, const PackedVector4Array &p_brushes_to, int p_brush_count, const PackedVector4Array &p_bursts, int p_burst_count) {
+	_sync();
+	step(p_delta, p_brushes_from, p_brushes_to, p_brush_count, p_bursts, p_burst_count);
+}
+
+Array FogFluidSim::_build_bind(float p_time, const Vector3 &p_origin, const Vector3 &p_player, const Vector3 &p_camera, const Vector3 &p_light_dir, const Color &p_light, const Color &p_ambient) {
+	_sync();
+	return build(p_time, p_origin, p_player, p_camera, p_light_dir, p_light, p_ambient);
+}
+
+void FogFluidSim::_sync() {
+	if (job_state.load(std::memory_order_acquire) == JOB_IDLE) {
+		return;
+	}
+	const uint64_t started = OS::get_singleton()->get_ticks_usec();
+	int expected = JOB_QUEUED;
+	if (job_state.compare_exchange_strong(expected, JOB_RUNNING, std::memory_order_acq_rel)) {
+		// The worker has not started it: do the work here instead of waiting.
+		_run_job();
+		inline_runs++;
+		job_state.store(JOB_IDLE, std::memory_order_release);
+	} else {
+		while (job_state.load(std::memory_order_acquire) != JOB_IDLE) {
+			OS::get_singleton()->delay_usec(100);
+		}
+	}
+	last_wait_usec = OS::get_singleton()->get_ticks_usec() - started;
+}
+
+void FogFluidSim::_worker_entry(void *p_self) {
+	FogFluidSim *self = static_cast<FogFluidSim *>(p_self);
+#ifdef VITA_ENABLED
+	self->worker_affinity_rc = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_2);
+#endif
+	while (true) {
+		self->worker_wake.wait();
+		if (self->worker_exit.load(std::memory_order_acquire)) {
+			break;
+		}
+		int expected = JOB_QUEUED;
+		if (self->job_state.compare_exchange_strong(expected, JOB_RUNNING, std::memory_order_acq_rel)) {
+			self->_run_job();
+			self->worker_runs++;
+			self->job_state.store(JOB_IDLE, std::memory_order_release);
+		}
+	}
+}
+
+void FogFluidSim::_stop_worker() {
+	if (!worker.is_started()) {
+		return;
+	}
+	_sync();
+	worker_exit.store(true, std::memory_order_release);
+	worker_wake.post();
+	worker.wait_to_finish();
+	worker_exit.store(false, std::memory_order_release);
+}
+
+void FogFluidSim::set_async(bool p_enabled) {
+	_sync();
+	if (p_enabled == async) {
+		return;
+	}
+	async = p_enabled;
+	if (async) {
+		Thread::Settings settings;
+		settings.priority = Thread::PRIORITY_NORMAL;
+		worker.start(_worker_entry, this, settings);
+		if (!worker.is_started()) {
+			async = false;
+		}
+	} else {
+		_stop_worker();
+	}
+}
+
+void FogFluidSim::post_step_build(float p_delta, const PackedVector4Array &p_brushes_from, const PackedVector4Array &p_brushes_to, int p_brush_count, const PackedVector4Array &p_bursts, int p_burst_count,
+		float p_time, const Vector3 &p_origin, const Vector3 &p_player, const Vector3 &p_camera, const Vector3 &p_light_dir, const Color &p_light, const Color &p_ambient) {
+	_sync();
+	// Packed arrays are copy-on-write: the script can keep writing its own
+	// copies while the worker reads these.
+	job.delta = p_delta;
+	job.brushes_from = p_brushes_from;
+	job.brushes_to = p_brushes_to;
+	job.brush_count = p_brush_count;
+	job.bursts = p_bursts;
+	job.burst_count = p_burst_count;
+	job.time = p_time;
+	job.origin = p_origin;
+	job.player = p_player;
+	job.camera = p_camera;
+	job.light_dir = p_light_dir;
+	job.light = p_light;
+	job.ambient = p_ambient;
+	job_result = Array();
+	if (!async) {
+		_run_job();
+		inline_runs++;
+		return;
+	}
+	job_state.store(JOB_QUEUED, std::memory_order_release);
+	worker_wake.post();
+}
+
+Array FogFluidSim::take_result() {
+	_sync();
+	Array result = job_result;
+	job_result = Array();
+	return result;
 }
 
 void FogFluidSim::_bind_methods() {
@@ -846,9 +983,13 @@ void FogFluidSim::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_height", "x", "y"), &FogFluidSim::get_height);
 	ClassDB::bind_method(D_METHOD("clear_bodies"), &FogFluidSim::clear_bodies);
 	ClassDB::bind_method(D_METHOD("add_body", "world_bounds", "round"), &FogFluidSim::add_body);
-	ClassDB::bind_method(D_METHOD("step", "delta", "brushes_from", "brushes_to", "brush_count", "bursts", "burst_count"), &FogFluidSim::step);
-	ClassDB::bind_method(D_METHOD("build", "time", "origin", "player", "camera", "light_dir", "light", "ambient"), &FogFluidSim::build);
+	ClassDB::bind_method(D_METHOD("step", "delta", "brushes_from", "brushes_to", "brush_count", "bursts", "burst_count"), &FogFluidSim::_step_bind);
+	ClassDB::bind_method(D_METHOD("build", "time", "origin", "player", "camera", "light_dir", "light", "ambient"), &FogFluidSim::_build_bind);
 	ClassDB::bind_method(D_METHOD("make_indices"), &FogFluidSim::make_indices);
 	ClassDB::bind_method(D_METHOD("make_uvs"), &FogFluidSim::make_uvs);
 	ClassDB::bind_method(D_METHOD("get_timings"), &FogFluidSim::get_timings);
+	ClassDB::bind_method(D_METHOD("set_async", "enabled"), &FogFluidSim::set_async);
+	ClassDB::bind_method(D_METHOD("is_async"), &FogFluidSim::is_async);
+	ClassDB::bind_method(D_METHOD("post_step_build", "delta", "brushes_from", "brushes_to", "brush_count", "bursts", "burst_count", "time", "origin", "player", "camera", "light_dir", "light", "ambient"), &FogFluidSim::post_step_build);
+	ClassDB::bind_method(D_METHOD("take_result"), &FogFluidSim::take_result);
 }

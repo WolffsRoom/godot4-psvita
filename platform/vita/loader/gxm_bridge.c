@@ -6,10 +6,12 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/gxm.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "shacc_runtime.h"
+#include "diag.h"
 static int drawing;
 static int gpu_pending;
 static void wait_gpu(void);
@@ -644,6 +646,9 @@ extern const SceGxmProgramParameter *_vita2d_colorWvpParam;
 static SceGxmShaderPatcherId light_fragment_id;
 static SceGxmFragmentProgram *light_fragment_program;
 static int light_program_failed;
+static SceGxmShaderPatcherId shadow_fragment_id;
+static SceGxmFragmentProgram *shadow_fragment_program;
+static int shadow_program_failed;
 typedef struct GXMLightMesh {
     vita2d_color_vertex *vertices;
     unsigned count;
@@ -720,6 +725,70 @@ int vita_gxm_light_mesh_draw(void *handle, const float *mvp) {
     if (!drawing || !mesh || !mvp || !ensure_light_program()) return 0;
     begin_scene3d();
     draw_light_vertices(mesh->vertices, mesh->count, mvp);
+    return 1;
+}
+/* Dynamic/skinned equivalent of the resident light mesh. The posed vertices
+ * already live on the CPU, so use the per-frame pool and the same 2x
+ * multiplicative lighting program without consuming the persistent arena. */
+int vita_gxm_light_triangles(const float *xyz, const uint32_t *colors, unsigned count, const float *mvp) {
+    if (!drawing || !xyz || !colors || !count || count > 3072 || count % 3 || !mvp || !ensure_light_program()) return 0;
+    vita2d_color_vertex *vertices = vita2d_pool_memalign(count * sizeof(*vertices), 8);
+    if (!vertices) return 0;
+    for (unsigned i = 0; i < count; i++) {
+        vertices[i].x = xyz[i * 3]; vertices[i].y = xyz[i * 3 + 1]; vertices[i].z = xyz[i * 3 + 2];
+        vertices[i].color = colors[i];
+    }
+    flush_batch();
+    begin_scene3d();
+    draw_light_vertices(vertices, count, mvp);
+    return 1;
+}
+static int ensure_shadow_program(void) {
+    if (shadow_fragment_program) return 1;
+    if (shadow_program_failed) return 0;
+    SceGxmShaderPatcher *patcher = vita2d_get_shader_patcher();
+    int err = patcher ? sceGxmShaderPatcherRegisterProgram(patcher, &color_f_gxp_start, &shadow_fragment_id) : -1;
+    if (err >= 0) {
+        static const SceGxmBlendInfo blend = {
+            .colorMask = SCE_GXM_COLOR_MASK_ALL,
+            .colorFunc = SCE_GXM_BLEND_FUNC_MIN,
+            .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
+            .colorSrc = SCE_GXM_BLEND_FACTOR_ONE,
+            .colorDst = SCE_GXM_BLEND_FACTOR_ONE,
+            .alphaSrc = SCE_GXM_BLEND_FACTOR_ZERO,
+            .alphaDst = SCE_GXM_BLEND_FACTOR_ONE,
+        };
+        err = sceGxmShaderPatcherCreateFragmentProgram(patcher, shadow_fragment_id,
+                SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE,
+                &blend, &color_v_gxp_start, &shadow_fragment_program);
+    }
+    fprintf(stderr, "[gxm3d] projected shadow program rc=0x%08x\n", (unsigned)err);
+    fflush(stderr);
+    if (err < 0 || !shadow_fragment_program) {
+        shadow_fragment_program = NULL;
+        shadow_program_failed = 1;
+        return 0;
+    }
+    return 1;
+}
+int vita_gxm_shadow_triangles(const float *xyz, unsigned count, const float *mvp, uint32_t color) {
+    if (!drawing || !xyz || !count || count > 3072 || count % 3 || !mvp || !ensure_shadow_program()) return 0;
+    vita2d_color_vertex *vertices = vita2d_pool_memalign(count * sizeof(*vertices), 8);
+    if (!vertices) return 0;
+    for (unsigned i = 0; i < count; i++) {
+        vertices[i].x = xyz[i * 3]; vertices[i].y = xyz[i * 3 + 1]; vertices[i].z = xyz[i * 3 + 2];
+        vertices[i].color = color;
+    }
+    flush_batch();
+    begin_scene3d();
+    SceGxmContext *ctx = vita2d_get_context();
+    sceGxmSetVertexProgram(ctx, _vita2d_colorVertexProgram);
+    sceGxmSetFragmentProgram(ctx, shadow_fragment_program);
+    void *uniforms;
+    sceGxmReserveVertexDefaultUniformBuffer(ctx, &uniforms);
+    sceGxmSetUniformDataF(uniforms, _vita2d_colorWvpParam, 0, 16, mvp);
+    sceGxmSetVertexStream(ctx, 0, vertices);
+    sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, vita2d_get_linear_indices(), count);
     return 1;
 }
 /* Additive blending for glows and flares (the original shader uses blend_add). */
@@ -880,6 +949,73 @@ static unsigned long long canvas_shader_hash(const char *src) {
     for (; *src; src++) h = (h ^ (unsigned char)*src) * 1099511628211ull;
     return h;
 }
+/* Persistent shader binaries (RE4 port lesson: never compile in the middle of
+ * gameplay). Lookup order for a translated Cg source with hash <key>:
+ *   1. app0:shadercache/<key>.gxp  - shipped in the VPK (harvested on device);
+ *      used even when the on-device compiler is off.
+ *   2. ux0:data/<game>/shadercache/<key>.gxp - written after the first
+ *      successful compile, so later launches skip SceShaccCg.
+ *   3. ux0:data/<game>/shadercache/<key>.fail - a source that failed before is
+ *      not compiled again.
+ * The folder name carries a version; bump it when the translator output or
+ * the fragment setup changes in a way that keeps the same source hash. */
+#define GXM_SHADER_CACHE_DIR "shadercache"
+#define GXM_SHADER_CACHE_MAX (256 * 1024)
+static void shader_cache_path(char *out, unsigned cap, const char *root, unsigned long long key, const char *ext) {
+    const unsigned n = (unsigned)strlen(root);
+    const char *sep = (n && root[n - 1] == ':') ? "" : "/"; /* "app0:" vs "ux0:data/x" */
+    snprintf(out, cap, "%s%s" GXM_SHADER_CACHE_DIR "/%016llx.%s", root, sep, key, ext);
+}
+static SceGxmProgram *shader_cache_load(const char *path, unsigned *out_size) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) return NULL;
+    SceOff len = sceIoLseek(fd, 0, SCE_SEEK_END);
+    sceIoLseek(fd, 0, SCE_SEEK_SET);
+    SceGxmProgram *program = NULL;
+    if (len > 16 && len <= GXM_SHADER_CACHE_MAX) {
+        program = malloc((size_t)len);
+        if (program && sceIoRead(fd, program, (SceSize)len) != (int)len) {
+            free(program);
+            program = NULL;
+        }
+    }
+    sceIoClose(fd);
+    /* A truncated or foreign file must never reach the shader patcher. */
+    if (program && (memcmp(program, "GXP", 3) != 0 || sceGxmProgramCheck(program) < 0 ||
+            sceGxmProgramGetSize(program) != (unsigned)len)) {
+        fprintf(stderr, "[gxm-shacc] cache entry rejected: %s\n", path);
+        free(program);
+        program = NULL;
+    }
+    if (program) *out_size = (unsigned)len;
+    return program;
+}
+static void shader_cache_write(unsigned long long key, const char *ext, const void *data, unsigned size) {
+    char dir[160], path[192], tmp[200];
+    snprintf(dir, sizeof(dir), "%s/" GXM_SHADER_CACHE_DIR, vita_data_dir());
+    sceIoMkdir(dir, 0777);
+    shader_cache_path(path, sizeof(path), vita_data_dir(), key, ext);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    SceUID fd = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd < 0) return;
+    const int written = size ? sceIoWrite(fd, data, size) : 0;
+    sceIoClose(fd);
+    if (written != (int)size) {
+        sceIoRemove(tmp);
+        return;
+    }
+    /* Write then rename: a power-off mid-write leaves only the .tmp file. */
+    sceIoRemove(path);
+    sceIoRename(tmp, path);
+}
+static int shader_cache_has(const char *root, unsigned long long key, const char *ext) {
+    char path[192];
+    SceIoStat st;
+    shader_cache_path(path, sizeof(path), root, key, ext);
+    return sceIoGetstat(path, &st) >= 0;
+}
+static unsigned shader_cache_hits;
+static unsigned shader_cache_misses;
 int vita_gxm_canvas_shader_compiler_enabled(void) {
     return vita_shacc_enabled();
 }
@@ -904,21 +1040,47 @@ int vita_gxm_canvas_shader_create(const char *cg_source) {
         fprintf(stderr, "[gxm-shacc] shader limit reached (%d)\n", GXM_CANVAS_SHADER_LIMIT);
         return 0;
     }
-    if (!vita_shacc_enabled()) return 0;
     unsigned size = 0;
-    const SceGxmProgram *compiled = vita_shacc_compile_fragment(cg_source, &size);
-    if (!compiled || !size) {
-        fprintf(stderr, "[gxm-shacc] shader compile failed key=%llx (failure cached)\n", key);
-        fflush(stderr);
-        if (canvas_failed_source_count < GXM_FAILED_SOURCE_LIMIT)
-            canvas_failed_sources[canvas_failed_source_count++] = key;
-        vita_shacc_release_output();
-        return 0;
+    char cache_file[192];
+    const unsigned long long t_begin = sceKernelGetProcessTimeWide();
+    shader_cache_path(cache_file, sizeof(cache_file), "app0:", key, "gxp");
+    SceGxmProgram *copy = shader_cache_load(cache_file, &size);
+    if (!copy && vita_shacc_enabled()) {
+        shader_cache_path(cache_file, sizeof(cache_file), vita_data_dir(), key, "gxp");
+        copy = shader_cache_load(cache_file, &size);
     }
-    SceGxmProgram *copy = malloc(size);
-    if (!copy) { vita_shacc_release_output(); return 0; }
-    memcpy(copy, compiled, size);
-    vita_shacc_release_output();
+    if (copy) {
+        shader_cache_hits++;
+        fprintf(stderr, "[gxm-shacc] cache hit %s bytes=%u load_us=%u\n", cache_file, size,
+                (unsigned)(sceKernelGetProcessTimeWide() - t_begin));
+    } else {
+        if (!vita_shacc_enabled()) return 0;
+        if (shader_cache_has(vita_data_dir(), key, "fail")) {
+            fprintf(stderr, "[gxm-shacc] key=%llx failed on an earlier run, not compiling again\n", key);
+            fflush(stderr);
+            if (canvas_failed_source_count < GXM_FAILED_SOURCE_LIMIT)
+                canvas_failed_sources[canvas_failed_source_count++] = key;
+            return 0;
+        }
+        shader_cache_misses++;
+        const SceGxmProgram *compiled = vita_shacc_compile_fragment(cg_source, &size);
+        if (!compiled || !size) {
+            fprintf(stderr, "[gxm-shacc] shader compile failed key=%llx (failure cached)\n", key);
+            fflush(stderr);
+            if (canvas_failed_source_count < GXM_FAILED_SOURCE_LIMIT)
+                canvas_failed_sources[canvas_failed_source_count++] = key;
+            vita_shacc_release_output();
+            shader_cache_write(key, "fail", NULL, 0);
+            return 0;
+        }
+        copy = malloc(size);
+        if (!copy) { vita_shacc_release_output(); return 0; }
+        memcpy(copy, compiled, size);
+        vita_shacc_release_output();
+        fprintf(stderr, "[gxm-shacc] compiled key=%llx compile_us=%u (cache miss)\n", key,
+                (unsigned)(sceKernelGetProcessTimeWide() - t_begin));
+        shader_cache_write(key, "gxp", copy, size);
+    }
     SceGxmShaderPatcher *patcher = vita2d_get_shader_patcher();
     GXMCanvasShader *entry = &canvas_shaders[canvas_shader_count];
     SceGxmShaderPatcherId id = 0;
@@ -952,7 +1114,8 @@ int vita_gxm_canvas_shader_create(const char *cg_source) {
     }
     entry->key = key; entry->gxp = copy; entry->id = id; entry->fragment = program;
     canvas_shader_count++;
-    fprintf(stderr, "[gxm-shacc] compiled program=%u bytes=%u key=%llx\n", canvas_shader_count, size, key);
+    fprintf(stderr, "[gxm-shacc] compiled program=%u bytes=%u key=%llx cache_hits=%u cache_misses=%u\n",
+            canvas_shader_count, size, key, shader_cache_hits, shader_cache_misses);
     fflush(stderr);
     return (int)canvas_shader_count;
 }

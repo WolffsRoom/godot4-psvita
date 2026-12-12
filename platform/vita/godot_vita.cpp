@@ -163,6 +163,9 @@ int main(int argc, char *argv[]) {
 	char output_log[160];
     snprintf(output_log, sizeof(output_log), "%.*s/godot_stdout.log", int(strrchr(engine_log, '/') - engine_log), engine_log);
     freopen(output_log, "w", stdout);
+	// Line-buffered: print() output used to stay in the buffer and the log was
+	// left empty on the console.
+	setvbuf(stdout, nullptr, _IOLBF, 0);
 	snprintf(output_log, sizeof(output_log), "%.*s/godot_stderr.log", int(strrchr(engine_log, '/') - engine_log), engine_log);
     freopen(output_log, "w", stderr);
 	vlog("engine: before Main::setup\n");

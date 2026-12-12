@@ -868,6 +868,51 @@ int vita_gxm_light_mesh_draw(void *handle, const float *mvp) {
     return 1;
 }
 
+int vita_gxm_light_triangles(const float *xyz, const uint32_t *colors, unsigned count, const float *mvp) {
+    if (!drawing || !xyz || !colors || !count || count > 3072 || count % 3 || !mvp) return 0;
+    VGLColorVertex *vertices = malloc(count * sizeof(*vertices));
+    if (!vertices) return 0;
+    for (unsigned i = 0; i < count; i++) {
+        vertices[i].x = xyz[i * 3]; vertices[i].y = xyz[i * 3 + 1]; vertices[i].z = xyz[i * 3 + 2];
+        vertices[i].color = colors[i];
+    }
+    begin_scene3d();
+    set_mvp3d(mvp);
+    use_program(color_program);
+    glBlendFuncSeparate(GL_DST_COLOR, GL_SRC_COLOR, GL_ZERO, GL_ONE);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(*vertices), vertices);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(*vertices), (const void *)((const uint8_t *)vertices + 3 * sizeof(float)));
+    glDrawArrays(GL_TRIANGLES, 0, count);
+    apply_blend();
+    free(vertices);
+    return 1;
+}
+
+int vita_gxm_shadow_triangles(const float *xyz, unsigned count, const float *mvp, uint32_t color) {
+    if (!drawing || !xyz || !count || count > 3072 || count % 3 || !mvp) return 0;
+    VGLColorVertex *vertices = malloc(count * sizeof(*vertices));
+    if (!vertices) return 0;
+    for (unsigned i = 0; i < count; i++) {
+        vertices[i].x = xyz[i * 3]; vertices[i].y = xyz[i * 3 + 1]; vertices[i].z = xyz[i * 3 + 2];
+        vertices[i].color = color;
+    }
+    begin_scene3d();
+    set_mvp3d(mvp);
+    use_program(color_program);
+    /* VitaGL's GLES2 compatibility headers do not consistently expose
+     * GL_MIN. The hardware GXM path uses MIN blending; this host fallback
+     * keeps ordinary alpha blending for preview and test portability. */
+    apply_blend();
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(*vertices), vertices);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(*vertices), (const void *)((const uint8_t *)vertices + 3 * sizeof(float)));
+    glDrawArrays(GL_TRIANGLES, 0, count);
+    apply_blend();
+    free(vertices);
+    return 1;
+}
+
 void vita_gxm_finish(void) {
     if (!initialized) return;
     vita_gxm_end(0);

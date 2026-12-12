@@ -1,6 +1,7 @@
 #include "rasterizer_gxm_vita.h"
 #include "gxm_bridge.h"
 #include "core/config/project_settings.h"
+#include "core/os/os.h"
 #include "servers/rendering/dummy/rasterizer_canvas_dummy.h"
 #include "servers/rendering/dummy/storage/texture_storage.h"
 #include <stdio.h>
@@ -33,8 +34,13 @@ class GXMTextureStorage : public RendererDummy::TextureStorage {
         Size2i size;
         Size2i image_size; // Pixel size of the uploaded data (size may be overridden).
         void *gpu = nullptr;
+        // Dynamic images are queued by the game thread and copied only when
+        // get_gpu() is called from the draw, after vita_gxm_begin has waited
+        // for the previous frame. Writing here used to make CPU fog flicker.
+        Ref<Image> pending_update;
         unsigned long long failed_epoch = ~0ULL;
         bool has_alpha = false;
+        unsigned long long last_used_frame = 0;
     };
     struct CanvasTexture {
         RID diffuse;
@@ -44,6 +50,7 @@ class GXMTextureStorage : public RendererDummy::TextureStorage {
     HashMap<RID, RID> proxies;
     HashMap<RID, CanvasTexture> canvas_textures;
     unsigned long long allocation_epoch = 0;
+    unsigned long long frame_epoch = 1;
     bool readback = vita_gxm_texture_readback_supported() != 0;
 
     // Creates the GPU copy. With readback, the RGBA8 image is then released:
@@ -55,7 +62,31 @@ class GXMTextureStorage : public RendererDummy::TextureStorage {
         if (readback) t.image.unref();
         return true;
     }
+    bool restore_image(Texture &t) {
+        if (t.image.is_valid()) return true;
+        if (!t.gpu || t.image_size.x < 1 || t.image_size.y < 1) return false;
+        Vector<uint8_t> data;
+        data.resize(t.image_size.x * t.image_size.y * 4);
+        if (!vita_gxm_texture_read(t.gpu, data.ptrw(), t.image_size.x, t.image_size.y)) return false;
+        t.image = Image::create_from_data(t.image_size.x, t.image_size.y, false, Image::FORMAT_RGBA8, data);
+        return t.image.is_valid();
+    }
 public:
+    void next_frame() { frame_epoch++; }
+    unsigned evict_stale_gpu(RID exclude) {
+        unsigned evicted = 0;
+        for (KeyValue<RID, Texture> &entry : textures) {
+            Texture &candidate = entry.value;
+            if (entry.key == exclude || !candidate.gpu || candidate.last_used_frame + 1 >= frame_epoch) continue;
+            if (!restore_image(candidate)) continue;
+            vita_gxm_texture_free(candidate.gpu);
+            candidate.gpu = nullptr;
+            candidate.failed_epoch = ~0ULL;
+            evicted++;
+        }
+        if (evicted) allocation_epoch++;
+        return evicted;
+    }
     void release_gpu() {
         for (KeyValue<RID, Texture> &entry : textures) {
             vita_gxm_texture_free(entry.value.gpu);
@@ -74,11 +105,23 @@ public:
     }
     void texture_2d_initialize(RID rid, const Ref<Image> &image) override {
         ERR_FAIL_COND(!owns_texture(rid) || image.is_null() || image->is_empty());
-        Ref<Image> rgba = image->duplicate();
+        const uint64_t t_begin = OS::get_singleton()->get_ticks_usec();
+        // The GXM path samples only level 0, so drop the mip chain before
+        // decompressing/converting: imported 3D textures carry ~33% extra
+        // pixels that were decoded, converted and then thrown away.
+        Ref<Image> rgba;
+        if (image->has_mipmaps()) {
+            rgba = image->get_image_from_mipmap(0);
+        } else {
+            rgba = image->duplicate();
+        }
+        const uint64_t t_copy = OS::get_singleton()->get_ticks_usec();
         if (rgba->is_compressed()) {
             ERR_FAIL_COND_MSG(rgba->decompress() != OK, "GXM: image decompression failed.");
         }
+        const uint64_t t_decode = OS::get_singleton()->get_ticks_usec();
         rgba->convert(Image::FORMAT_RGBA8);
+        const uint64_t t_convert = OS::get_singleton()->get_ticks_usec();
         Texture *old = textures.getptr(rid);
         if (old && old->gpu) {
             vita_gxm_texture_free(old->gpu);
@@ -92,10 +135,17 @@ public:
         // Cut-out and blended textures skip the multiplicative lighting pass,
         // which would also darken whatever shows through their holes.
         t.has_alpha = rgba->detect_alpha() != Image::ALPHA_NONE;
-        // Upload while the game is loading instead of on the first frame
-        // that draws the texture. If the renderer is not up yet or the GPU
-        // budget is full, get_gpu() retries lazily as before.
-        upload(t);
+        // Upload only when a draw actually uses the texture. Hidden menus,
+        // diagnostic previews and cached scenes must not consume CDRAM.
+        const uint64_t t_end = OS::get_singleton()->get_ticks_usec();
+        // Slow loads only: shows which stage to move offline (export-time
+        // conversion) when a scene takes long to open on the console.
+        if (t_end - t_begin >= 20000) {
+            fprintf(stderr, "[gxm-tex] %dx%d %s mips=%d total_us=%u copy=%u decode=%u convert=%u alpha=%u\n",
+                    t.image_size.x, t.image_size.y, Image::get_format_name(t.format).utf8().get_data(), image->get_mipmap_count(),
+                    unsigned(t_end - t_begin), unsigned(t_copy - t_begin), unsigned(t_decode - t_copy), unsigned(t_convert - t_decode),
+                    unsigned(t_end - t_convert));
+        }
         textures.insert(rid, t);
     }
     void texture_2d_update(RID rid, const Ref<Image> &image, int layer = 0) override {
@@ -104,13 +154,8 @@ public:
         // overwrite the GPU copy instead of freeing and mapping a new block.
         Texture *t = textures.getptr(rid);
         if (t && t->gpu && t->image.is_null() && image.is_valid() && image->get_format() == Image::FORMAT_RGBA8 && !image->has_mipmaps() &&
-                t->image_size == Size2i(image->get_width(), image->get_height()) &&
-                vita_gxm_texture_update(t->gpu, image->get_data().ptr(), t->image_size.x, t->image_size.y)) {
-            if (!t->has_alpha) {
-                const uint8_t *pixels = image->get_data().ptr();
-                const int count = t->image_size.x * t->image_size.y;
-                for (int i = 0; i < count && !t->has_alpha; i++) t->has_alpha = pixels[i * 4 + 3] != 255;
-            }
+                t->image_size == Size2i(image->get_width(), image->get_height())) {
+            t->pending_update = image;
             return;
         }
         texture_2d_initialize(rid, image);
@@ -234,7 +279,20 @@ public:
         }
         Texture *t = textures.getptr(base);
         if (!t) return nullptr;
-        if (t->gpu) return t->gpu;
+        t->last_used_frame = frame_epoch;
+        if (t->gpu) {
+            if (t->pending_update.is_valid()) {
+                Ref<Image> update = t->pending_update;
+                t->pending_update.unref();
+                vita_gxm_texture_update(t->gpu, update->get_data().ptr(), t->image_size.x, t->image_size.y);
+                if (!t->has_alpha) {
+                    const uint8_t *pixels = update->get_data().ptr();
+                    const int count = t->image_size.x * t->image_size.y;
+                    for (int i = 0; i < count && !t->has_alpha; i++) t->has_alpha = pixels[i * 4 + 3] != 255;
+                }
+            }
+            return t->gpu;
+        }
         if (t->image.is_null()) return nullptr;
         {
             // When the GPU budget is exhausted, suppress *per-frame* retries
@@ -242,6 +300,15 @@ public:
             // 60,000+ errors tanked FPS and caused log writes each frame.
             if (t->failed_epoch == allocation_epoch) return nullptr;
             if (!upload(*t)) {
+                const unsigned evicted = evict_stale_gpu(base);
+                if (evicted) {
+                    fprintf(stderr, "[gxm2d] evicted %u stale textures before %dx%d allocation (frame=%llu)\n",
+                            evicted, t->image->get_width(), t->image->get_height(), frame_epoch);
+                    fflush(stderr);
+                    upload(*t);
+                }
+            }
+            if (!t->gpu) {
                 t->failed_epoch = allocation_epoch;
                 static unsigned failed_once;
                 if (failed_once++ < 8) {
@@ -423,6 +490,7 @@ void RasterizerGXMVita::set_boot_image_with_stretch(const Ref<Image> &p_image, c
 void RasterizerGXMVita::end_frame(bool present) {
     vita_gxm_begin(0xff000000);
     vita_gxm_end(present);
+    static_cast<GXMTextureStorage *>(texture_storage)->next_frame();
 }
 RasterizerGXMVita::~RasterizerGXMVita() {
     vita_gxm_end(0);

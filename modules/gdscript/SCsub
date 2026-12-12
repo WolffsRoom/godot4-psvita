@@ -6,6 +6,9 @@ Import("env_modules")
 
 env_gdscript = env_modules.Clone()
 
+if env["platform"] == "vita":
+    env_gdscript.VitaHotPath()
+
 env_gdscript.add_source_files(env.modules_sources, "*.cpp")
 
 if env.editor_build:

@@ -49,7 +49,23 @@ def get_opts():
         ("vita_gl_root", "Explicit patched VitaGL directory (library and source/vitaGL.h)", ""),
         BoolVariable("touch", "Enable touch input", True),
         BoolVariable("debug_symbols", "Add debugging symbols to release/template builds", False),
+        BoolVariable("vita_hot_o2", "Build the hot modules (GDScript VM, 3D physics, fog) with -O2 in size-optimized templates", True),
     ]
+
+
+def _vita_hot_path(env):
+    """Switch a cloned module env from -Os to -O2 (size builds only).
+
+    The template is built with -Os to save RAM, but the per-frame CPU cost of
+    the GDScript VM and the physics solver dominates the console profile
+    ([vita-prof] physics_scripts/process). These modules trade a few hundred
+    KB of code for speed; everything else stays -Os. Off with vita_hot_o2=no
+    for A/B runs.
+    """
+    if not env["vita_hot_o2"] or not env["optimize"].startswith("size"):
+        return
+    env["OPTIMIZELEVEL"] = "-O2"
+    env["CCFLAGS"] = [flag for flag in env["CCFLAGS"] if flag != "-Os"]
 
 
 def get_doc_classes():
@@ -156,6 +172,7 @@ def configure(env: "SConsEnvironment"):
     else:
         print_error('The "editor" target is not supported on Vita; use template_debug/template_release.')
         sys.exit(255)
+    env.AddMethod(_vita_hot_path, "VitaHotPath")
 
     if env["debug_symbols"]:
         env.Append(CCFLAGS=["-g2"])

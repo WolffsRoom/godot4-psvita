@@ -3,6 +3,11 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
-env.add_source_files(env.modules_sources, "*.cpp")
+# Own env so the Vita template can build the solver with -O2 (VitaHotPath).
+env_physics_3d = env.Clone()
+if env["platform"] == "vita":
+    env_physics_3d.VitaHotPath()
 
-SConscript("joints/SCsub")
+env_physics_3d.add_source_files(env.modules_sources, "*.cpp")
+
+SConscript("joints/SCsub", exports={"env": env_physics_3d})

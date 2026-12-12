@@ -33,9 +33,11 @@
 #ifdef VITA_ENABLED
 #include <cstdio>
 uint64_t vita_prof_us[VITA_PROF_MAX] = {};
+VitaProfWindow vita_prof_window = {};
 #endif
 
 #include "core/config/engine.h"
+#include "core/object/callable_mp.h"
 #include "core/config/project_settings.h"
 #include "core/core_globals.h"
 #include "core/crypto/crypto.h"
@@ -174,6 +176,35 @@ static Input *input = nullptr;
 static InputMap *input_map = nullptr;
 static TranslationServer *translation_server = nullptr;
 static Performance *performance = nullptr;
+
+#ifdef VITA_ENABLED
+// "vita/*" custom monitors: last 300-frame window of [vita-prof], in ms, so a
+// game can show them on screen with Performance.get_custom_monitor().
+static double vita_mon_ms(uint32_t p_us) {
+	return p_us / 1000.0;
+}
+static double vita_mon_frame() { return vita_mon_ms(vita_prof_window.frame_avg_us); }
+static double vita_mon_frame_max() { return vita_mon_ms(vita_prof_window.frame_max_us); }
+static double vita_mon_process() { return vita_mon_ms(vita_prof_window.slot_us[VITA_PROF_PROCESS]); }
+static double vita_mon_physics_scripts() { return vita_mon_ms(vita_prof_window.slot_us[VITA_PROF_PHYSICS_SCRIPTS]); }
+static double vita_mon_physics3d() { return vita_mon_ms(vita_prof_window.slot_us[VITA_PROF_PHYSICS_3D]); }
+static double vita_mon_render() { return vita_mon_ms(vita_prof_window.slot_us[VITA_PROF_RENDER]); }
+static double vita_mon_physics_ticks() { return vita_prof_window.physics_ticks_x100 / 100.0; }
+static double vita_mon_slow33() { return vita_prof_window.slow33; }
+
+static void vita_register_monitors() {
+	Performance *perf = Performance::get_singleton();
+	const Vector<Variant> no_args;
+	perf->add_custom_monitor("vita/frame_ms", callable_mp_static(&vita_mon_frame), no_args);
+	perf->add_custom_monitor("vita/frame_max_ms", callable_mp_static(&vita_mon_frame_max), no_args);
+	perf->add_custom_monitor("vita/process_ms", callable_mp_static(&vita_mon_process), no_args);
+	perf->add_custom_monitor("vita/physics_scripts_ms", callable_mp_static(&vita_mon_physics_scripts), no_args);
+	perf->add_custom_monitor("vita/physics3d_ms", callable_mp_static(&vita_mon_physics3d), no_args);
+	perf->add_custom_monitor("vita/render_ms", callable_mp_static(&vita_mon_render), no_args);
+	perf->add_custom_monitor("vita/physics_ticks_per_frame", callable_mp_static(&vita_mon_physics_ticks), no_args);
+	perf->add_custom_monitor("vita/slow_frames_33ms", callable_mp_static(&vita_mon_slow33), no_args);
+}
+#endif
 static PackedData *packed_data = nullptr;
 #ifdef MINIZIP_ENABLED
 static ZipArchive *zip_packed_data = nullptr;
@@ -1008,6 +1039,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	performance = memnew(Performance);
 	GDREGISTER_CLASS(Performance);
 	engine->add_singleton(Engine::Singleton("Performance", performance));
+#ifdef VITA_ENABLED
+	vita_register_monitors();
+#endif
 
 	// Only flush stdout in debug builds by default, as spamming `print()` will
 	// decrease performance if this is enabled.
@@ -5074,17 +5108,47 @@ bool Main::iteration() {
 #ifdef VITA_ENABLED
 	{
 		static unsigned vita_prof_frames = 0;
+		static uint64_t vita_frame_sum = 0;
+		static uint64_t vita_frame_max = 0;
+		static unsigned vita_physics_ticks = 0;
+		static unsigned vita_slow33 = 0;
+		static unsigned vita_slow50 = 0;
+		// ticks_elapsed is the wall time since the previous iteration began, so
+		// it includes the present wait; the first frame after a long load is
+		// skipped by the 1 s clamp.
+		const uint64_t vita_frame_us = MIN(ticks_elapsed, (uint64_t)1000000);
+		vita_frame_sum += vita_frame_us;
+		vita_frame_max = MAX(vita_frame_max, vita_frame_us);
+		vita_physics_ticks += advance.physics_steps;
+		vita_slow33 += vita_frame_us > 33333 ? 1 : 0;
+		vita_slow50 += vita_frame_us > 50000 ? 1 : 0;
 		if (++vita_prof_frames == 300) {
 			static const char *names[VITA_PROF_MAX] = { "process", "physics_scripts", "navigation", "physics3d", "physics2d", "render", "animation", "skeleton", "audio3d" };
-			char line[512];
+			char line[640];
 			int length = snprintf(line, sizeof(line), "[vita-prof] avg_us_per_frame");
 			for (int i = 0; i < VITA_PROF_MAX; i++) {
-				length += snprintf(line + length, sizeof(line) - length, " %s=%u", names[i], unsigned(vita_prof_us[i] / vita_prof_frames));
+				vita_prof_window.slot_us[i] = uint32_t(vita_prof_us[i] / vita_prof_frames);
+				length += snprintf(line + length, sizeof(line) - length, " %s=%u", names[i], unsigned(vita_prof_window.slot_us[i]));
 				vita_prof_us[i] = 0;
 			}
+			vita_prof_window.frame_avg_us = uint32_t(vita_frame_sum / vita_prof_frames);
+			vita_prof_window.frame_max_us = uint32_t(vita_frame_max);
+			vita_prof_window.physics_ticks_x100 = vita_physics_ticks * 100 / vita_prof_frames;
+			vita_prof_window.slow33 = vita_slow33;
+			vita_prof_window.slow50 = vita_slow50;
+			snprintf(line + length, sizeof(line) - length, " | frame_avg=%u frame_max=%u physics_ticks_per_frame=%u.%02u slow33=%u slow50=%u of %u",
+					unsigned(vita_prof_window.frame_avg_us), unsigned(vita_prof_window.frame_max_us),
+					unsigned(vita_prof_window.physics_ticks_x100 / 100), unsigned(vita_prof_window.physics_ticks_x100 % 100),
+					vita_slow33, vita_slow50, vita_prof_frames);
 			fprintf(stderr, "%s\n", line);
 			fflush(stderr);
 			vita_prof_frames = 0;
+			vita_frame_sum = 0;
+			vita_frame_max = 0;
+			vita_physics_ticks = 0;
+			vita_slow33 = 0;
+			vita_slow50 = 0;
+			vita_prof_node_report();
 		}
 	}
 #endif

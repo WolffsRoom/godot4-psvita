@@ -27,6 +27,8 @@ int vita_gxm_vertex_lighting_available(void);
 void *vita_gxm_light_mesh_create(const float *xyz, unsigned count);
 void vita_gxm_light_mesh_set_colors(void *mesh, const uint32_t *colors);
 int vita_gxm_light_mesh_draw(void *mesh, const float *mvp);
+int vita_gxm_light_triangles(const float *xyz, const uint32_t *colors, unsigned count, const float *mvp);
+int vita_gxm_shadow_triangles(const float *xyz, unsigned count, const float *mvp, uint32_t color);
 /* Runtime-compiled native GXM canvas shaders (Cg -> GXP via vitaShaRK).
  * Uniforms use Godot ShaderMaterial names and are uploaded per draw. */
 typedef struct VitaGXMCanvasUniform {
