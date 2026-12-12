@@ -577,6 +577,7 @@ extern int sendto();
 extern int setenv();
 extern int setjmp();
 extern int setlocale();
+extern int setvbuf();
 extern int setsid();
 extern int setsockopt();
 extern int signal();
