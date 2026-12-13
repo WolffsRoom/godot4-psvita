@@ -35,7 +35,16 @@ protected:
 
 public:
 	VitaExportEditorPlugin() {
-		const String root = OS::get_singleton()->get_executable_path().get_base_dir().path_join("vita");
+		String base_dir = OS::get_singleton()->get_executable_path().get_base_dir();
+
+		#ifdef MACOS_ENABLED
+		if (base_dir.contains("/Contents/MacOS")) {
+			base_dir = base_dir.path_join("../../..").simplify_path();
+		}
+		#endif
+
+		const String root = base_dir.path_join("vita");
+
 		Ref<Script> platform_script = ResourceLoader::load(root.path_join("platform.gd"));
 		ERR_FAIL_COND_MSG(platform_script.is_null() || !platform_script->can_instantiate(), "Missing or invalid Vita support files beside the editor executable.");
 		platform.instantiate();

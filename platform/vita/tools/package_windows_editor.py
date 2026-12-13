@@ -4,7 +4,7 @@ import re
 import shutil
 
 ROOT = Path(__file__).resolve().parents[4]
-SOURCE = ROOT / "godot-master/platform/vita/editor/addons/psvita"
+SOURCE = ROOT / "godot4-psvita/platform/vita/editor/addons/psvita"
 OUT = ROOT / "editor-vita-integrado"
 SUPPORT = OUT / "vita"
 SUPPORT.mkdir(parents=True, exist_ok=True)
@@ -29,6 +29,6 @@ shutil.copy2(SOURCE / "iconGodotPSV.png", SUPPORT / "iconGodotPSV.png")
 shutil.copy2(ROOT / "editor-vita/ProjetoVita/addons/psvita/templates/vita_release.zip",
              SUPPORT / "templates/vita_release.zip")
 for source, destination in (("LICENSE.txt", "LICENSE-Godot.txt"), ("COPYRIGHT.txt", "COPYRIGHT.txt"), ("AUTHORS.md", "AUTHORS.md")):
-    shutil.copy2(ROOT / "godot-master" / source, OUT / destination)
+    shutil.copy2(ROOT / "godot4-psvita" / source, OUT / destination)
 (OUT / "_sc_").touch()
 print(OUT)
