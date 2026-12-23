@@ -35,5 +35,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install Cg compiler (syntax check of translated shaders)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nvidia-cg-toolkit || echo "cgc unavailable, Cg syntax check skipped"
+
       - name: Run host tests
         run: platform/vita/tools/run_tests.sh

@@ -59,14 +59,22 @@ jobs:
       - name: Download portable Vita support payload
         env:
           GH_TOKEN: ${{ github.token }}
-          # Push runs use the latest published support release until the v0.4
-          # Windows ZIP exists; the runtime check below then marks the
-          # artifacts as not for release.
-          SUPPORT_TAG: ${{ inputs.support_release || 'v0.3' }}
+          # Push runs use v0.4 once that release has its Windows ZIP, else
+          # v0.3; the runtime check below marks a v0.3 payload as not for
+          # release.
+          SUPPORT_TAG: ${{ inputs.support_release }}
         shell: bash
         run: |
           mkdir -p _build/support-download _build/support
-          gh release download "$SUPPORT_TAG" --pattern '*Windows-x64.zip' --dir _build/support-download
+          if [ -z "$SUPPORT_TAG" ]; then
+            SUPPORT_TAG=v0.3
+            if gh release download v0.4 --pattern '*Windows-x64.zip' --dir _build/support-download; then
+              SUPPORT_TAG=v0.4
+            fi
+          fi
+          echo "support release: $SUPPORT_TAG"
+          ls _build/support-download/*.zip >/dev/null 2>&1 || \
+            gh release download "$SUPPORT_TAG" --pattern '*Windows-x64.zip' --dir _build/support-download
           python - <<'PY'
           import pathlib, zipfile
           source = next(pathlib.Path('_build/support-download').glob('*.zip'))
@@ -139,11 +147,6 @@ jobs:
       - name: Packaging tests
         run: python platform/vita/tools/tests/test_package_editor_distribution.py
 
-      - name: GXM shader translator test
-        if: matrix.host == 'linux'
-        run: |
-          sudo apt-get install -y nvidia-cg-toolkit || echo "cgc unavailable: Cg syntax check skipped"
-          python platform/vita/tools/tests/test_gxm_shader_translator.py
 
       - name: Linux Vita export smoke test
         if: matrix.host == 'linux'
