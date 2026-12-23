@@ -22,13 +22,23 @@ GUIDES = (
 )
 
 
+# Guides kept in the repository win over the copies in the support payload,
+# which comes from an older release.
+REPO_GUIDES = Path(__file__).resolve().parents[1] / "editor"
+
+
+def guide_source(source: Path, name: str) -> Path:
+    tracked = REPO_GUIDES / name
+    return tracked if tracked.is_file() else source / name
+
+
 def copy_support(source: Path, destination: Path) -> None:
     template = source / "vita" / "templates" / "vita_release.zip"
     if not template.is_file():
         raise FileNotFoundError(f"Missing required Vita template: {template}")
     shutil.copytree(source / "vita", destination / "vita", dirs_exist_ok=True)
     for name in GUIDES:
-        candidate = source / name
+        candidate = guide_source(source, name)
         if candidate.is_file():
             shutil.copy2(candidate, destination / name)
     for directory in ("Exemplo", "Exports"):
@@ -84,7 +94,7 @@ def package_distribution(platform: str, arch: str, payload: Path, support: Path,
             resources = app / "Contents" / "Resources"
             resources.mkdir(parents=True, exist_ok=True)
             for name in GUIDES:
-                source = support / name
+                source = guide_source(support, name)
                 if source.is_file():
                     shutil.copy2(source, resources / name)
         else:

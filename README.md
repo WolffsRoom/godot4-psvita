@@ -40,6 +40,7 @@
 <summary><b>Overview and Features</b></summary>
 
 - [What This Project Is](#what-this-project-is)
+- [What's New in v0.4](#whats-new-in-v04)
 - [What's New in v0.3](#whats-new-in-v03)
 - [Desktop Editors with PS Vita Export](#desktop-editors-with-ps-vita-export)
 - [LiveArea Template Selection with Previews](#livearea-template-selection-with-previews)
@@ -90,6 +91,21 @@ Godot 4 does not run on the PS Vita out of the box: the Vita has a 444 MHz quad-
 | **Desktop editors** (`modules/vita_editor` + `platform/vita/editor`) | Godot 4.8-dev7 editor builds for Windows x64, Linux x86_64 and universal macOS in which **PS Vita is a built-in export platform**. They turn any compatible project into an installable VPK, with LiveArea, trophies and a separate data folder. |
 
 ---
+
+<a id="whats-new-in-v04"></a>
+<h2 align="center"><img src="docs/images/headings/light/whats-new-in-v04.png#gh-light-mode-only" alt="What's new in v0.4" width="900"><img src="docs/images/headings/dark/whats-new-in-v04.png#gh-dark-mode-only" alt="What's new in v0.4" width="900"></h2>
+
+Version 0.4 reworks the on-console shader compiler, fixes exporting and the desktop editors, and lays the groundwork for faster games:
+
+- **Export no longer blocked ([#7](https://github.com/WolffsRoom/godot4-psvita/issues/7)):** v0.3 presets stored `Desativado:disabled` for CapUnlocker and the shader compiler, so validation always failed. Old presets are converted when they are validated.
+- **Vita project overrides work:** the platform feature tag is now `vita`, as the editor and runtime compare it. **Preparar configurações para PS Vita** writes `.vita` keys and removes the old `.Vita` ones; the runtime still accepts `Vita`.
+- **Editors open Forward+/Mobile projects ([#6](https://github.com/WolffsRoom/godot4-psvita/issues/6)):** they fall back to Compatibility instead of failing with "Video driver not found". The Linux editor supports X11 and Wayland.
+- **Shader compiler, new translator:** the CanvasItem → Cg translation now follows the forms that compiled on hardware (no variable named after the `COLOR` semantic, every uniform passed to `main()`), sends shader defaults to the GPU, keeps Godot's modulate rules, and adds `TEXTURE_PIXEL_SIZE`, `FRAGCOORD`, a real `SCREEN_UV`, `textureLod` on the screen texture, GLSL `mod()` and `atan(y, x)`. Compiled programs are cached in `ux0:data/<folder>/shadercache/` (or shipped in `app0:shadercache/`). See [SHADER_COMPILER.md](platform/vita/SHADER_COMPILER.md).
+- **Performance groundwork:** GDScript, Godot Physics 3D and the fog module are built with `-O2` inside the size-optimised template; textures decode only mip level 0; `print()` reaches `godot_stdout.log`; `[vita-prof]` reports slow frames and physics ticks per frame, and `debug/vita/profile_nodes` lists the slowest nodes. See [PERFORMANCE_V04.md](platform/vita/PERFORMANCE_V04.md).
+- **GXM per-frame updates:** meshes and textures can be updated in place (`vita_gxm_mesh_update_indexed`, `vita_gxm_texture_update`) without reallocating CDRAM, and the CPU ground fog module (`FogFluidSim`) can run on a second core.
+- **v0.4 self test:** the self test adds a shader stage with eight CanvasItem shaders and writes which ones compiled to `ux0:data/g4v04selftest/logs/selftest_report.txt`.
+
+**Upgrading from v0.3:** re-export with the v0.4 editor and click **Preparar configurações para PS Vita** again to move `.Vita` overrides to `.vita`. Games with a forked loader must add the `vita_gxm_mesh_update_indexed`, `vita_gxm_mesh_filter`, `vita_gxm_texture_update`, `vita_gxm_light_triangles`, `vita_gxm_shadow_triangles` and `setvbuf` imports, or they abort at boot. Delete `ux0:data/<folder>/shadercache/` after updating the runtime.
 
 <a id="whats-new-in-v03"></a>
 <h2 align="center"><img src="docs/images/headings/light/whats-new-in-v03.png#gh-light-mode-only" alt="What's new in v0.3" width="900"><img src="docs/images/headings/dark/whats-new-in-v03.png#gh-dark-mode-only" alt="What's new in v0.3" width="900"></h2>
@@ -429,7 +445,7 @@ The PS Vita export and trophy panels are currently labelled in Portuguese (for e
 
 - Canvas 2D is a subset: CanvasItem shaders/materials, CanvasGroup effects, GPU particles and some text modes are not rendered (unsupported materials fall back to unshaded drawing).
 - 3D is experimental (see above); performance and memory must be checked per game. Many animated Sprite3D or Label3D nodes whose text changes every frame are expensive on the CPU (24 live Label3D took about 120 ms per frame in the self test).
-- The shader compiler is experimental and off by default; translated CanvasItem shaders do not compile on hardware yet.
+- The shader compiler is experimental and off by default. Only fragment CanvasItem shaders are translated (no `vertex()`, `varying`, `light()`, matrices or Light2D); check every shader on hardware before shipping with it on.
 - No C#, GDExtension or remote debugging on the Vita. Scripts are exported as text.
 - The runtime is pinned to **Godot 4.8-dev7**; projects from other 4.x versions usually open after conversion, but the template is not interchangeable with other engine builds.
 - Trophies are packaged but not unlocked at run time yet.
@@ -462,14 +478,14 @@ Linux x86_64 editor and portable ZIP:
 
 ```bash
 platform/vita/tools/build_linux_editor.sh "$PWD/_build/editor-linux"
-python platform/vita/tools/package_editor_distribution.py --platform linux --arch x86_64 --payload _build/editor-linux/Godot4Vita --support /path/to/portable-support --output releases/Godot4Vita-v0.3-Linux-x86_64.zip
+python platform/vita/tools/package_editor_distribution.py --platform linux --arch x86_64 --payload _build/editor-linux/Godot4Vita --support /path/to/portable-support --output releases/Godot4Vita-v0.4-Linux-x86_64.zip
 ```
 
 Universal macOS editor (Intel + Apple Silicon) and portable ZIP:
 
 ```bash
 platform/vita/tools/build_macos_editor.sh "$PWD/_build/editor-macos"
-python platform/vita/tools/package_editor_distribution.py --platform macos --arch universal --payload _build/editor-macos/Godot4Vita.app --support /path/to/portable-support --output releases/Godot4Vita-v0.3-macOS-universal.zip
+python platform/vita/tools/package_editor_distribution.py --platform macos --arch universal --payload _build/editor-macos/Godot4Vita.app --support /path/to/portable-support --output releases/Godot4Vita-v0.4-macOS-universal.zip
 ```
 
 `portable-support` is the extracted editor distribution containing `vita/templates/vita_release.zip`. Linux display drivers, the Compatibility fallback and validation are described in [INTEGRATED_LINUX.md](platform/vita/editor/INTEGRATED_LINUX.md). Without an argument the build scripts write to `../_build/` beside the checkout. The **Godot4Vita editor distributions** workflow builds the Linux editor on Ubuntu 22.04 and the macOS editor on macOS 15, exports a sample project to a VPK with each, and publishes checksummed artifacts for validation before a release.
@@ -490,7 +506,7 @@ See [BUILDING.md](platform/vita/BUILDING.md), [INTEGRATED_WINDOWS.md](platform/v
 | `platform/vita/editor/addons/psvita/` | Export platform, LiveArea previews, trophy tools (GDScript) |
 | `modules/vita_editor/` | Native editor plugin that registers PS Vita in the desktop editors |
 | `platform/vita/tools/` | Build, packaging, template, validation and coredump tools |
-| `platform/vita/tests/` | Test projects: ColorRect, canvas, 3D mesh, Dodge the Creeps, renderer benchmark, GXM 3D feature test, v0.2/v0.3 showcases and the v0.3 self test |
+| `platform/vita/tests/` | Test projects: ColorRect, canvas, 3D mesh, Dodge the Creeps, renderer benchmark, GXM 3D feature test, v0.2/v0.3 showcases and the self test (v0.4) |
 
 ---
 

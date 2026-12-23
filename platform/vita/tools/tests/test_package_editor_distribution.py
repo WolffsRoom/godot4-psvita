@@ -56,6 +56,8 @@ class EditorDistributionTest(unittest.TestCase):
                 self.assertEqual(mode & 0o111, 0o111)
                 self.assertIn(prefix + "vita/templates/vita_release.zip", names)
                 self.assertIn(prefix + "LEIA-ME.md", names)
+                # The repository's guide replaces the support payload's copy.
+                self.assertIn(b"v0.4", archive.read(prefix + "LEIA-ME.md"))
 
     def test_windows_archive_is_self_contained(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
