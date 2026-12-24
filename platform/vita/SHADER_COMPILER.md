@@ -202,3 +202,20 @@ Vita compiler yet.
 Hardware validation: the v0.4 self test (G4VT00004) has a "shaders" stage
 that draws the eight test shaders in safe mode and copies the runtime's
 translate/compile/draw lines into selftest_report.txt.
+
+
+## v0.4 hardware result and early init (2026-12-24)
+
+The v0.4 self test (G4VT00004, safe mode, module present in ur0:data with
+3,407,920 bytes) crashed in the shader stage at "[vita-shacc] init BEGIN":
+thread "SceShaccCg EntryCall", prefetch abort 0x30003, LR inside SceShaccCg
+(module_start), with 23 MB of user memory free. No shader had been compiled;
+this is the same crash as R2/R3 when the module is loaded late. The R3/R4
+"early" and "cg_probe" runs, which load it before libgodot.so, never crashed.
+
+Since v0.4 the loader initializes vitaShaRK before loading libgodot.so
+whenever the export enables the compiler (shacc.cfg safe/experimental) and the
+module is found; godot_loader.log shows "[vita-shacc] early init loaded=1".
+If that fails, compiles are refused for the whole run; the module is never
+loaded late again. The app0:shacc_diag.cfg diagnostic modes still override
+this.

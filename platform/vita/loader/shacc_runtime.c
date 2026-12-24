@@ -148,7 +148,7 @@ static int load_compiler(void) {
 }
 int vita_shacc_diagnostic_boot(void) {
     vita_shacc_configure();
-    if (!vita_shacc_enabled() || !diagnostic_mode[0]) return 0;
+    if (!vita_shacc_enabled()) return 0;
     if (!strncmp(diagnostic_mode, "module_only", 11)) {
         const VitaShaccInfo *status = vita_shacc_probe();
         if (!status->available) return -1;
@@ -225,6 +225,27 @@ int vita_shacc_diagnostic_boot(void) {
         fflush(stderr);
         return loaded ? 2 : -3;
     }
+    if (!diagnostic_mode[0]) {
+        if (!vita_shacc_probe()->available) return 0;
+        /* Production path (v0.4). SceShaccCg's module_start aborts with a
+         * prefetch abort in thread "SceShaccCg EntryCall" when the module is
+         * loaded late, after libgodot.so and the game have taken most user
+         * memory (Vita 2026-11-02 R2/R3 and 2026-12-24 v0.4 self test: the
+         * last line was "init BEGIN", free user memory 23 MB). Loaded here,
+         * before the engine, it started on the same console every time
+         * (R3/R4 "early" and "cg_probe" modes). So when the export enables
+         * the compiler and the module is present, initialize it now; the
+         * engine only compiles later. If this fails, compiles are refused
+         * instead of retrying the load inside the game. */
+        fprintf(stderr, "[vita-shacc] early init BEGIN (before Godot .so load)\n");
+        fflush(stderr);
+        const int loaded = load_compiler();
+        fprintf(stderr, "[vita-shacc] early init END loaded=%d rc=0x%08x\n",
+                loaded, (unsigned)info.load_rc);
+        fflush(stderr);
+        debugPrintf("[vita-shacc] early init loaded=%d rc=0x%08x\n", loaded, (unsigned)info.load_rc);
+        return loaded ? 2 : -3;
+    }
     return 0;
 }
 static int source_allowed(const char *src, size_t bytes) {
@@ -285,5 +306,6 @@ void vita_shacc_shutdown(void) {
     vita_shacc_release_output();
     if (info.loaded) shark_end();
     info.loaded = 0;
-    load_attempted = 0;
+    /* load_attempted stays set: a later compile must never load the module
+     * late (see vita_shacc_diagnostic_boot). */
 }
